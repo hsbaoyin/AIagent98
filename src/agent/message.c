@@ -91,6 +91,10 @@ Message *msglist_add(MessageList *list, MsgRole role, const char *content)
     }
     m->role = role;
     m->content = a98_strdup(content ? content : "");
+    if (m->content == NULL) {
+        list->count--;             /* roll back the slot */
+        return NULL;
+    }
     return m;
 }
 
@@ -103,8 +107,17 @@ Message *msglist_add_assistant(MessageList *list, const char *content,
     }
     m->role = MSG_ASSISTANT;
     m->content = a98_strdup(content ? content : "");
+    if (m->content == NULL) {
+        list->count--;
+        return NULL;
+    }
     if (tool_calls_json != NULL && tool_calls_json[0] != '\0') {
         m->tool_calls_json = a98_strdup(tool_calls_json);
+        if (m->tool_calls_json == NULL) {
+            a98_free(m->content);
+            list->count--;
+            return NULL;
+        }
     }
     return m;
 }
@@ -120,6 +133,13 @@ Message *msglist_add_tool(MessageList *list, const char *tool_call_id,
     m->content = a98_strdup(content ? content : "");
     m->tool_call_id = a98_strdup(tool_call_id ? tool_call_id : "");
     m->name = a98_strdup(name ? name : "");
+    if (m->content == NULL || m->tool_call_id == NULL || m->name == NULL) {
+        a98_free(m->content);
+        a98_free(m->tool_call_id);
+        a98_free(m->name);
+        list->count--;
+        return NULL;
+    }
     return m;
 }
 

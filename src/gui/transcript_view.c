@@ -114,6 +114,7 @@ typedef struct {
 
     int scroll_y;      /* first visible pixel row */
     int stick_bottom;
+    int wheel_delta;   /* preserve partial WM_MOUSEWHEEL detents */
 
     char exe_dir[A98_MAX_PATH];
     char emoji_dir[A98_MAX_PATH];
@@ -407,6 +408,44 @@ static int tv_line_y(TvDoc *d, int idx)
     return y;
 }
 
+static void tv_sync_scrollbar(TvDoc *d, int content, int view)
+{
+    SCROLLINFO si;
+    int max_pos = content > view ? content - view : 0;
+
+    if (d == NULL || d->hwnd == NULL) return;
+    if (d->scroll_y < 0) d->scroll_y = 0;
+    if (d->scroll_y > max_pos) d->scroll_y = max_pos;
+    memset(&si, 0, sizeof(si));
+    si.cbSize = sizeof(si);
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = content > 0 ? content - 1 : 0;
+    si.nPage = view > 0 ? (UINT)view : 0;
+    si.nPos = d->scroll_y;
+    SetScrollInfo(d->hwnd, SB_VERT, &si, TRUE);
+}
+
+static void tv_set_scroll_y(TvDoc *d, int y, int notify_parent)
+{
+    RECT rc;
+    int content, view, max_pos;
+
+    if (d == NULL || d->hwnd == NULL) return;
+    GetClientRect(d->hwnd, &rc);
+    content = tv_content_height(d);
+    view = rc.bottom - rc.top;
+    max_pos = content > view ? content - view : 0;
+    if (y < 0) y = 0;
+    if (y > max_pos) y = max_pos;
+    d->scroll_y = y;
+    d->stick_bottom = (max_pos - y <= 2);
+    tv_sync_scrollbar(d, content, view);
+    InvalidateRect(d->hwnd, NULL, FALSE);
+    if (notify_parent)
+        PostMessageA(GetParent(d->hwnd), A98TV_VIEWPORT_CHANGED, 0, 0);
+}
+
 static void tv_recalc(TvDoc *d)
 {
     RECT rc;
@@ -421,6 +460,7 @@ static void tv_recalc(TvDoc *d)
         d->scroll_y = content - view > 0 ? content - view : 0;
     }
     if (d->scroll_y < 0) d->scroll_y = 0;
+    tv_sync_scrollbar(d, content, view);
     if (d->hwnd != NULL) InvalidateRect(d->hwnd, NULL, FALSE);
 }
 
@@ -799,42 +839,44 @@ static LRESULT CALLBACK tv_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_VSCROLL:
         if (d != NULL) {
             RECT rc;
-            int content, view, delta = 0;
+            SCROLLINFO si;
+            int content, view, y = d->scroll_y;
             GetClientRect(hwnd, &rc);
             content = tv_content_height(d);
             view = rc.bottom - rc.top;
             switch (LOWORD(wp)) {
-            case SB_LINEUP: delta = -d->line_h; break;
-            case SB_LINEDOWN: delta = d->line_h; break;
-            case SB_PAGEUP: delta = -view; break;
-            case SB_PAGEDOWN: delta = view; break;
-            case SB_TOP: delta = -d->scroll_y; break;
-            case SB_BOTTOM: delta = content - d->scroll_y; break;
-            default: break;
+            case SB_LINEUP: y -= d->line_h; break;
+            case SB_LINEDOWN: y += d->line_h; break;
+            case SB_PAGEUP: y -= view; break;
+            case SB_PAGEDOWN: y += view; break;
+            case SB_TOP: y = 0; break;
+            case SB_BOTTOM: y = content > view ? content - view : 0; break;
+            case SB_THUMBPOSITION:
+            case SB_THUMBTRACK:
+                memset(&si, 0, sizeof(si));
+                si.cbSize = sizeof(si);
+                si.fMask = SIF_TRACKPOS;
+                if (GetScrollInfo(hwnd, SB_VERT, &si)) y = si.nTrackPos;
+                else y = (int)(unsigned short)HIWORD(wp);
+                break;
+            case SB_ENDSCROLL:
+                return 0;
+            default:
+                return 0;
             }
-            d->scroll_y += delta;
-            if (d->scroll_y < 0) d->scroll_y = 0;
-            if (d->scroll_y > content - view) d->scroll_y = content - view > 0 ? content - view : 0;
-            d->stick_bottom = (d->scroll_y >= content - view - 2);
-            InvalidateRect(hwnd, NULL, FALSE);
-            PostMessage(GetParent(hwnd), A98TV_VIEWPORT_CHANGED, 0, 0);
+            tv_set_scroll_y(d, y, 1);
         }
         return 0;
 
     case WM_MOUSEWHEEL:
         if (d != NULL) {
             int delta = (short)HIWORD(wp);
-            d->scroll_y -= (delta / 120) * (d->line_h * 3);
-            if (d->scroll_y < 0) d->scroll_y = 0;
-            {
-                RECT rc; int content, view;
-                GetClientRect(hwnd, &rc);
-                content = tv_content_height(d); view = rc.bottom - rc.top;
-                if (d->scroll_y > content - view) d->scroll_y = content - view > 0 ? content - view : 0;
-                d->stick_bottom = (d->scroll_y >= content - view - 2);
-            }
-            InvalidateRect(hwnd, NULL, FALSE);
-            PostMessage(GetParent(hwnd), A98TV_VIEWPORT_CHANGED, 0, 0);
+            int notches;
+            d->wheel_delta += delta;
+            notches = d->wheel_delta / WHEEL_DELTA;
+            d->wheel_delta -= notches * WHEEL_DELTA;
+            if (notches != 0)
+                tv_set_scroll_y(d, d->scroll_y - notches * (d->line_h * 3), 1);
         }
         return 0;
 
@@ -905,18 +947,14 @@ static LRESULT CALLBACK tv_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
             if (wp == VK_PRIOR || wp == VK_NEXT || wp == VK_UP || wp == VK_DOWN) {
-                RECT rc; int content, view, delta = 0;
+                RECT rc; int view, delta = 0;
                 GetClientRect(hwnd, &rc);
-                content = tv_content_height(d); view = rc.bottom - rc.top;
+                view = rc.bottom - rc.top;
                 if (wp == VK_UP) delta = -d->line_h;
                 else if (wp == VK_DOWN) delta = d->line_h;
                 else if (wp == VK_PRIOR) delta = -view;
                 else delta = view;
-                d->scroll_y += delta;
-                if (d->scroll_y < 0) d->scroll_y = 0;
-                if (d->scroll_y > content - view) d->scroll_y = content - view > 0 ? content - view : 0;
-                d->stick_bottom = (d->scroll_y >= content - view - 2);
-                InvalidateRect(hwnd, NULL, FALSE);
+                tv_set_scroll_y(d, d->scroll_y + delta, 1);
                 return 0;
             }
         }

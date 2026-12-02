@@ -71,4 +71,10 @@ if(MINGW)
     target_link_options(a98 PRIVATE -static)
     target_link_options(agent98 PRIVATE -static)
     target_link_options(tlsprobe PRIVATE -static)
+
+    # NOTE (audit): MinGW `windres` has a known bug splitting `-I"<path with
+    # space>"` internally and passing `agent/src` to `cc1`.  If the source
+    # directory path contains a space, build in a no-space directory OR use a
+    # Windows 8.3 short-name path for the source root (e.g. `WIN9XA~1`).  The
+    # shipped OpenWatcom build (`build_ow.cmd`) is unaffected (uses `INCLUDE`).
 endif()

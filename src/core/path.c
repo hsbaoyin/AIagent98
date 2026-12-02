@@ -269,6 +269,14 @@ static int has_reparse_point(const char *path)
     return attr != 0xFFFFFFFFUL && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
+int a98_path_is_reparse(const char *p)
+{
+    if (p == NULL || p[0] == '\0') {
+        return 0;
+    }
+    return has_reparse_point(p);
+}
+
 int a98_path_resolve_in_root(const char *root, const char *user_path,
                              char *resolved, size_t cap)
 {

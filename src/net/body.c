@@ -159,7 +159,10 @@ int body_decoder_feed(BodyDecoder *d, const char *data, size_t len,
                     set_err(err, errcap, "chunk size line too long");
                     return -1;
                 }
-                str_append_char(&d->line, c);
+                if (str_append_char(&d->line, c) != 0) {
+                    set_err(err, errcap, "out of memory in chunk size");
+                    return -1;
+                }
             }
         } else if (d->state == 1) {
             /* Chunk data. */
@@ -209,7 +212,10 @@ int body_decoder_feed(BodyDecoder *d, const char *data, size_t len,
                     set_err(err, errcap, "trailer line too long");
                     return -1;
                 }
-                str_append_char(&d->line, c);
+                if (str_append_char(&d->line, c) != 0) {
+                    set_err(err, errcap, "out of memory in trailer");
+                    return -1;
+                }
             }
         }
     }

@@ -563,7 +563,7 @@ static int emoji_token_at(const char *s, size_t len, size_t from, size_t *a,
 static void transcript_insert_run(App *app, const char *text, COLORREF color,
                                   int bold)
 {
-    CHARRANGE cr;
+    CHARRANGE cr = {0, 0};
     LONG start;
     LONG end;
     /* Record only the length, never the text: the transcript can contain
@@ -574,7 +574,12 @@ static void transcript_insert_run(App *app, const char *text, COLORREF color,
     /* Move to the end.  Whether the control collapses the selection or
      * selects everything, cpMax is the end of the text. */
     SendMessageA(app->transcript, EM_SETSEL, (WPARAM)-1, (LPARAM)-1);
-    SendMessageA(app->transcript, EM_EXGETSEL, 0, (LPARAM)&cr);
+    /* cr is pre-zeroed; if EM_EXGETSEL fails, start safe. */
+    if (SendMessageA(app->transcript, EM_EXGETSEL, 0, (LPARAM)&cr) != 0 ||
+        cr.cpMax < 0) {
+        /* fall back to appending at end */
+        cr.cpMax = GetWindowTextLengthA(app->transcript);
+    }
     cr.cpMin = cr.cpMax;
     SendMessageA(app->transcript, EM_EXSETSEL, 0, (LPARAM)&cr);
     start = cr.cpMax;

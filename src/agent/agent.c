@@ -69,6 +69,19 @@ static void emit_run_stats(Agent *a, const char *reason)
     emit(a, AGENT_EV_INFO, buf);
 }
 
+/* Writers that do not change test inputs; they must not arm the nudge. */
+static int tool_is_bookkeeping(const char *name)
+{
+    static const char *const pure[] = {
+        "mkdir", "touch", "snapshot", "set_attr", "todo_write", NULL
+    };
+    int i;
+    for (i = 0; pure[i] != NULL; i++) {
+        if (strcmp(name, pure[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 /* Only command/build results can prove that an acceptance check passed; a
  * read_file result may merely contain the words inside a test source file. */
 static int tool_reports_success(const char *name, const char *text)
@@ -182,18 +195,26 @@ static char *calls_to_json(const ChatResult *res)
             cJSON_Delete(fn);
             continue;
         }
+        int ok = 1;
         if (c->id != NULL && c->id[0] != '\0') {
-            cJSON_AddStringToObject(obj, "id", c->id);
+            if (!cJSON_AddStringToObject(obj, "id", c->id)) ok = 0;
         } else {
-            sprintf(idbuf, "call_%d", i);
-            cJSON_AddStringToObject(obj, "id", idbuf);
+            snprintf(idbuf, sizeof(idbuf), "call_%d", i);
+            if (!cJSON_AddStringToObject(obj, "id", idbuf)) ok = 0;
         }
-        cJSON_AddStringToObject(obj, "type", "function");
-        cJSON_AddStringToObject(fn, "name", c->name ? c->name : "");
-        cJSON_AddStringToObject(fn, "arguments",
-                                c->arguments.data ? c->arguments.data : "{}");
-        cJSON_AddItemToObject(obj, "function", fn);
-        cJSON_AddItemToArray(arr, obj);
+        if (ok && !cJSON_AddStringToObject(obj, "type", "function")) ok = 0;
+        if (ok && !cJSON_AddStringToObject(fn, "name", c->name ? c->name : "")) ok = 0;
+        if (ok && !cJSON_AddStringToObject(fn, "arguments",
+                                c->arguments.data ? c->arguments.data : "{}")) ok = 0;
+        if (ok && !cJSON_AddItemToObject(obj, "function", fn)) { ok = 0; fn = NULL; }
+        if (ok && !cJSON_AddItemToArray(arr, obj)) ok = 0;
+        if (!ok) {
+            cJSON_Delete(fn);
+            cJSON_Delete(obj);
+            cJSON_Delete(arr);
+            return NULL;
+        }
+        fn = NULL; obj = NULL;
     }
     text = cJSON_PrintUnformatted(arr);
     cJSON_Delete(arr);
@@ -227,12 +248,16 @@ static int tool_needs_confirm(const char *name, const char *args_json)
     const ToolDef *def = tools_find(name);
     if (def == NULL) return 0;
     if (strcmp(name, "http_request") == 0) {
-        /* GET and HEAD are read-only; anything that can send data asks. */
+        /* GET and HEAD are read-only *unless* out_file writes to disk; any
+         * data-sending method asks; any file write asks. */
         cJSON *args = args_json != NULL && args_json[0] != '\0'
                       ? cJSON_Parse(args_json) : NULL;
         const char *m = args != NULL ? json_string(args, "method") : NULL;
-        int needs = (m != NULL && a98_strcasecmp(m, "GET") != 0 &&
-                     a98_strcasecmp(m, "HEAD") != 0);
+        const char *of = args != NULL ? json_string(args, "out_file") : NULL;
+        int writes_file = (of != NULL && of[0] != '\0');
+        int sends_data = (m != NULL && a98_strcasecmp(m, "GET") != 0 &&
+                          a98_strcasecmp(m, "HEAD") != 0);
+        int needs = writes_file || sends_data;
         if (args != NULL) cJSON_Delete(args);
         return needs;
     }
@@ -534,22 +559,8 @@ int agent_run(Agent *a, const char *user_text, char *err, size_t errcap)
 
         calls_json = calls_to_json(&res);
         if (calls_json != NULL) {
-            {
-                char _rb[2048];
-                size_t _n = calls_json ? strlen(calls_json) : 0;
-                if (_n >= sizeof(_rb)) _n = sizeof(_rb) - 1;
-                if (calls_json) memcpy(_rb, calls_json, _n);
-                _rb[_n] = 0;
-                /* crude redact */
-                {
-                    char *q = _rb;
-                    while ((q = strstr(q, "api_key")) != NULL) {
-                        q += 7;
-                        while (*q && *q != ',' && *q != '}') { if (*q!='"'&&*q!='\\'&&*q!=':'&&*q!=' ') *q='*'; q++; }
-                    }
-                }
-                log_debug("tool calls: %s", _rb);
-            }
+            /* Log only the count, not raw arguments (they may carry secrets). */
+            log_debug("tool calls: %d", res.call_count);
         }
         if (msglist_add_assistant(&a->messages,
                                   res.content.data ? res.content.data : "",
@@ -715,7 +726,10 @@ int agent_run(Agent *a, const char *user_text, char *err, size_t errcap)
                         str_appendf(&out, "Tool error: %s", tool_err);
                     } else {
                         executed = 1;
-                        if (tools_tool_is_writer(name)) saw_write = 1;
+                        /* Only content-affecting writes arm the nudge; pure
+                         * mkdir/touch/snapshot/attr/todo changes do not. */
+                        if (tools_tool_is_writer(name) &&
+                            !tool_is_bookkeeping(name)) saw_write = 1;
                     }
                 }
                 if (executed && saw_write && a->cfg != NULL &&
@@ -728,6 +742,7 @@ int agent_run(Agent *a, const char *user_text, char *err, size_t errcap)
                     a->stats.nudge_count++;
                     emit(a, AGENT_EV_INFO,
                          "Acceptance checks passed; hint sent to the model.");
+                    saw_write = 0;   /* only fire once per file change */
                 }
                 truncate_output(&out);
                 /* Tool text can carry local-code-page paths (list_dir echoes
@@ -835,37 +850,47 @@ int agent_save_session(Agent *a, const char *path, char *err, size_t errcap)
         set_err(err, errcap, "out of memory");
         return -1;
     }
-    cJSON_AddNumberToObject(root, "version", 1);
+    if (!cJSON_AddNumberToObject(root, "version", 1)) { cJSON_Delete(root); set_err(err, errcap, "out of memory"); return -1; }
     {
         char timebuf[64];
-        sprintf(timebuf, "%ld", (long)time(NULL));
-        cJSON_AddStringToObject(root, "saved_at", timebuf);
+        snprintf(timebuf, sizeof(timebuf), "%ld", (long)time(NULL));
+        if (!cJSON_AddStringToObject(root, "saved_at", timebuf)) { cJSON_Delete(root); set_err(err, errcap, "out of memory"); return -1; }
     }
     arr = cJSON_AddArrayToObject(root, "messages");
+    if (arr == NULL) { cJSON_Delete(root); set_err(err, errcap, "out of memory"); return -1; }
     for (i = 0; i < a->messages.count; i++) {
         Message *m = &a->messages.items[i];
         cJSON *obj = cJSON_CreateObject();
         cJSON *tc;
+        int okmsg = 1;
         if (obj == NULL) {
-            continue;
+            cJSON_Delete(root);
+            set_err(err, errcap, "out of memory");
+            return -1;
         }
-        cJSON_AddStringToObject(obj, "role", msg_role_name(m->role));
-        if (m->content != NULL) {
-            cJSON_AddStringToObject(obj, "content", m->content);
+        if (!cJSON_AddStringToObject(obj, "role", msg_role_name(m->role))) okmsg = 0;
+        if (okmsg && m->content != NULL) {
+            if (!cJSON_AddStringToObject(obj, "content", m->content)) okmsg = 0;
         }
-        if (m->tool_calls_json != NULL) {
+        if (okmsg && m->tool_calls_json != NULL) {
             tc = cJSON_Parse(m->tool_calls_json);
             if (tc != NULL) {
-                cJSON_AddItemToObject(obj, "tool_calls", tc);
+                if (!cJSON_AddItemToObject(obj, "tool_calls", tc)) { cJSON_Delete(tc); okmsg = 0; }
             }
         }
-        if (m->tool_call_id != NULL) {
-            cJSON_AddStringToObject(obj, "tool_call_id", m->tool_call_id);
+        if (okmsg && m->tool_call_id != NULL) {
+            if (!cJSON_AddStringToObject(obj, "tool_call_id", m->tool_call_id)) okmsg = 0;
         }
-        if (m->name != NULL) {
-            cJSON_AddStringToObject(obj, "name", m->name);
+        if (okmsg && m->name != NULL) {
+            if (!cJSON_AddStringToObject(obj, "name", m->name)) okmsg = 0;
         }
-        cJSON_AddItemToArray(arr, obj);
+        if (okmsg && !cJSON_AddItemToArray(arr, obj)) okmsg = 0;
+        if (!okmsg) {
+            cJSON_Delete(obj);
+            cJSON_Delete(root);
+            set_err(err, errcap, "out of memory");
+            return -1;
+        }
     }
     text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
@@ -880,6 +905,12 @@ int agent_save_session(Agent *a, const char *path, char *err, size_t errcap)
         bak_len < 0 || bak_len >= (int)sizeof(bak)) {
         cJSON_free(text);
         set_err(err, errcap, "session path is too long");
+        return -1;
+    }
+    if (GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+        cJSON_free(text);
+        set_err(err, errcap, "temporary or recovery file already exists for session");
         return -1;
     }
     f = fopen(tmp, "wb");
@@ -903,11 +934,13 @@ int agent_save_session(Agent *a, const char *path, char *err, size_t errcap)
     /* Win9x rename() cannot replace an existing destination. Preserve the
      * current session until the complete temp file is ready, then move it to
      * a sibling backup while installing the new file. */
-    remove(bak);
     if (MoveFileA(path, bak)) {
         if (!MoveFileA(tmp, path)) {
             DWORD move_error = GetLastError();
-            MoveFileA(bak, path); /* best-effort rollback */
+            if (!MoveFileA(bak, path)) {
+                set_err(err, errcap, "session update failed; original retained at %s", bak);
+                return -1;
+            }
             remove(tmp);
             set_err(err, errcap, "cannot replace %s (error %lu)", path,
                     (unsigned long)move_error);

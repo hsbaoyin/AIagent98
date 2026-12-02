@@ -1,4 +1,4 @@
-﻿# AIagent98 Tools Reference (46)
+# AIagent98 Tools Reference (47)
 
 ## Read / Search
 | Tool | Confirm | Notes |
@@ -22,9 +22,9 @@
 | write_file | yes | Full rewrite, ANSI+CRLF for text |
 | append_file | yes | Append text |
 | edit | yes | Unique old_string replace; replace_all option |
-| apply_patch | yes | Multi-hunk `*** SEARCH` / `*** REPLACE` / `*** END`; writes `.bak` (aborts if the backup fails) |
-| touch | no | Create empty or bump mtime |
-| mkdir | no | Create parents |
+| apply_patch | yes | Multi-hunk `*** SEARCH` / `*** REPLACE` / `*** END`; safe temp+rename; not absolutely atomic on Win9x; keeps a persistent `.bak` of the original for `restore`; does NOT overwrite a pre-existing `.bak`; uses a separate `.a98bak` for rollback |
+| touch | yes | Create empty or bump mtime |
+| mkdir | yes | Create parents |
 | set_attr | yes | readonly / hidden / archive / system |
 
 ## Manage
@@ -51,15 +51,15 @@
 | build | yes | Run `build_ow.cmd` (or `command=`) and summarise compiler errors/warnings; needs `allow_shell=1` |
 | replace_across | apply only | Literal search/replace over many files; `dry_run=true` by default; `include=*.c`, `max_files` |
 | outline | no | List function and `#define` definitions in a source file |
-| restore | yes | Restore a file from its `.bak` backup |
-| snapshot | no | Copy the whole workspace to `<workspace>\.snapshots\<timestamp>[_name]\` |
+| restore | yes | Restore a file from its `.bak` backup; safe temp+rename; does not truncate first; reports failure |
+| snapshot | yes | Copy the whole workspace to `<workspace>\.snapshots\<timestamp>[_name]\`; reports incomplete copies; unique dest |
 | hexdump | no | Offset / hex / ASCII dump of a binary file (`offset`, `length`) |
 
 ## Network tools (extended, all gated by `[net] allow=1`)
 | Tool | Confirm | Notes |
 |------|---------|-------|
 | http_request | GET/HEAD no, others yes | URL, `method`, `headers` (one `Name: value` per line), `body`, `out_file`, `max_bytes` |
-| http_download | no | GET a URL to a workspace file; `max_bytes` |
+| http_download | yes | GET a URL to a workspace file; `max_bytes`; 2xx; temp+rename; fails on truncation; never leaves partial |
 | dns_resolve | no | Resolve a hostname to IPs |
 | tcp_probe | no | Test `host:port` reachability (`timeout_sec`) |
 | web_search | no | Search via `[net] search_url` (default DuckDuckGo HTML); `max_results` |

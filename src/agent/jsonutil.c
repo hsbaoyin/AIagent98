@@ -37,9 +37,9 @@ int json_int(cJSON *obj, const char *name, int def)
     if (cJSON_IsNumber(item)) {
         v = item->valuedouble;
         /* Converting a double outside the int range (or a NaN/Inf) to int is
-         * undefined behaviour.  The negated inclusive check also rejects NaN,
-         * for which every comparison is false. */
-        if (!(v >= (double)INT_MIN && v <= (double)INT_MAX)) {
+         * undefined behaviour.  The negated check also rejects NaN.
+         * Upper bound `v < 2147483648.0` is double-safe (= INT_MAX+1). */
+        if (!(v >= -2147483648.0 && v < 2147483648.0)) {
             return def;
         }
         return (int)v;

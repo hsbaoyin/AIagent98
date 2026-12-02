@@ -275,11 +275,40 @@ int tool_http_request_run(Agent *a, cJSON *args, Str *out, char *err, size_t err
     }
 
     if (out_file != NULL && out_file[0] != '\0') {
+        char tmp[A98_MAX_PATH + 8];
         if (tools_resolve_path(a, out_file, path, sizeof(path), err, errcap) != 0) {
             str_free(&raw);
             return -1;
         }
-        f = fopen(path, "wb");
+        /* Only save successful responses; check every I/O; write temp + rename.
+         * Never leave a partial file in place of a good one. */
+        if (resp.status < 200 || resp.status >= 300) {
+            str_free(&raw);
+            set_err(err, errcap,
+                    "not saving out_file: HTTP %d (not 2xx)", resp.status);
+            return -1;
+        }
+        if (truncated) {
+            str_free(&raw);
+            set_err(err, errcap, "not saving out_file: response truncated");
+            return -1;
+        }
+        if (snprintf(tmp, sizeof(tmp), "%s.a98tmp", path) >= (int)sizeof(tmp)) {
+            str_free(&raw);
+            set_err(err, errcap, "out_file path too long");
+            return -1;
+        }
+        {
+            char bak[A98_MAX_PATH + 8];
+            if (snprintf(bak, sizeof(bak), "%s.a98bak", path) >= (int)sizeof(bak) ||
+                GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES ||
+                GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+                str_free(&raw);
+                set_err(err, errcap, "temporary or recovery file already exists for out_file");
+                return -1;
+            }
+        }
+        f = fopen(tmp, "wb");
         if (f == NULL) {
             str_free(&raw);
             set_err(err, errcap, "cannot write out_file: %s", path);
@@ -288,12 +317,39 @@ int tool_http_request_run(Agent *a, cJSON *args, Str *out, char *err, size_t err
         /* A body can contain NUL bytes (ZIP/EXE/picture), so strlen() would
          * silently truncate it.  Use the Str byte count and check the write. */
         if (raw.len > 0 && fwrite(raw.data, 1, raw.len, f) != raw.len) {
-            fclose(f);
-            str_free(&raw);
+            fclose(f); remove(tmp); str_free(&raw);
             set_err(err, errcap, "cannot write out_file: %s (short write)", path);
             return -1;
         }
-        fclose(f);
+        if (fclose(f) != 0) {
+            remove(tmp); str_free(&raw);
+            set_err(err, errcap, "cannot write out_file: %s (close failed)", path);
+            return -1;
+        }
+        {
+            char bak[A98_MAX_PATH + 8];
+            int had_original = 0;
+            snprintf(bak, sizeof(bak), "%s.a98bak", path);
+            if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) had_original = 1;
+            if (had_original) {
+                if (!MoveFileA(path, bak)) {
+                    remove(tmp); str_free(&raw);
+                    set_err(err, errcap, "cannot replace out_file: %s", path);
+                    return -1;
+                }
+            }
+            if (!MoveFileA(tmp, path)) {
+                if (had_original && !MoveFileA(bak, path)) {
+                    str_free(&raw);
+                    set_err(err, errcap, "cannot replace out_file; original retained at %s", bak);
+                    return -1;
+                }
+                remove(tmp); str_free(&raw);
+                set_err(err, errcap, "cannot replace out_file: %s", path);
+                return -1;
+            }
+            if (had_original) remove(bak);
+        }
         save_raw = 1;
     }
 
@@ -369,27 +425,55 @@ int tool_http_download_run(Agent *a, cJSON *args, Str *out, char *err, size_t er
         set_err(err, errcap, "download failed: HTTP %d %s", resp.status, resp.reason);
         return -1;
     }
-    f = fopen(path, "wb");
-    if (f == NULL) {
+    /* Never leave a partial file; truncated responses fail. temp + rename. */
+    if (truncated) {
         str_free(&raw);
-        set_err(err, errcap, "cannot write file: %s", path);
+        set_err(err, errcap, "download truncated (net_max_bytes); not saving partial file");
         return -1;
     }
-    if (raw.len > 0 && fwrite(raw.data, 1, raw.len, f) != raw.len) {
-        fclose(f);
-        str_free(&raw);
-        set_err(err, errcap, "cannot write file: %s (short write)", path);
-        return -1;
+    {
+        char tmp[A98_MAX_PATH + 8];
+        char bak[A98_MAX_PATH + 8];
+        int had_original = 0;
+        if (snprintf(tmp, sizeof(tmp), "%s.a98tmp", path) >= (int)sizeof(tmp)) {
+            str_free(&raw); set_err(err, errcap, "path too long"); return -1;
+        }
+        snprintf(bak, sizeof(bak), "%s.a98bak", path);
+        if (GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES ||
+            GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+            str_free(&raw); set_err(err, errcap, "temporary or recovery file already exists: %s", path); return -1;
+        }
+        f = fopen(tmp, "wb");
+        if (f == NULL) {
+            str_free(&raw); set_err(err, errcap, "cannot write file: %s", path); return -1;
+        }
+        if (raw.len > 0 && fwrite(raw.data, 1, raw.len, f) != raw.len) {
+            fclose(f); remove(tmp); str_free(&raw);
+            set_err(err, errcap, "cannot write file: %s (short write)", path); return -1;
+        }
+        if (fclose(f) != 0) {
+            remove(tmp); str_free(&raw);
+            set_err(err, errcap, "cannot write file: %s (close failed)", path); return -1;
+        }
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) had_original = 1;
+        if (had_original && !MoveFileA(path, bak)) {
+            remove(tmp); str_free(&raw); set_err(err, errcap, "cannot replace file: %s", path); return -1;
+        }
+        if (!MoveFileA(tmp, path)) {
+            if (had_original && !MoveFileA(bak, path)) {
+                str_free(&raw); set_err(err, errcap, "cannot replace file; original retained at %s", bak); return -1;
+            }
+            remove(tmp); str_free(&raw); set_err(err, errcap, "cannot replace file: %s", path); return -1;
+        }
+        if (had_original) remove(bak);
     }
-    fclose(f);
     str_appendf(out, "downloaded %lu bytes to %s\n", (unsigned long)total, user);
-    if (truncated) str_append_cstr(out, "WARNING: response was truncated\n");
     str_free(&raw);
     return 0;
 }
 const ToolDef tool_http_download = {
     "http_download", "Download a URL to a workspace file. Disabled unless [net] allow=1.",
-    schema_http_download, 0, tool_http_download_run
+    schema_http_download, 1, tool_http_download_run
 };
 
 /* ---- dns_resolve ----------------------------------------------------- */
@@ -833,6 +917,8 @@ int tool_gist_upload_run(Agent *a, cJSON *args, Str *out, char *err, size_t errc
     char *raw = NULL;
     char *text = NULL;
     long size;
+    size_t got;
+    int io_bad;
     FILE *f;
     cJSON *root, *files, *fileobj;
     char *body;
@@ -857,19 +943,23 @@ int tool_gist_upload_run(Agent *a, cJSON *args, Str *out, char *err, size_t errc
 
     f = fopen(path, "rb");
     if (f == NULL) { set_err(err, errcap, "cannot open file: %s", path); return -1; }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); set_err(err, errcap, "cannot seek file"); return -1; }
     size = ftell(f);
-    rewind(f);
-    if (size < 0 || size > 1024 * 1024) {
+    if (size < 0 || size > 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         set_err(err, errcap, "file is too large for a gist (max 1 MB)");
         return -1;
     }
     raw = (char *)a98_alloc((size_t)size + 1);
     if (raw == NULL) { fclose(f); set_err(err, errcap, "oom"); return -1; }
-    size = (long)fread(raw, 1, (size_t)size, f);
-    raw[size] = '\0';
-    fclose(f);
+    got = fread(raw, 1, (size_t)size, f);
+    io_bad = got != (size_t)size || ferror(f);
+    if (fclose(f) != 0) io_bad = 1;
+    if (io_bad) {
+        a98_free(raw); set_err(err, errcap, "failed to read complete file for gist upload"); return -1;
+    }
+    raw[got] = '\0';
+    size = (long)got;
 
     if (a98_utf8_valid(raw, (size_t)size)) {
         text = raw;

@@ -1,5 +1,6 @@
 /* AIagent98 - pluggable skills. See skills.h. */
 #include "skills.h"
+#include "../core/path.h"
 
 #include <windows.h>
 #include <stdio.h>
@@ -71,13 +72,14 @@ static char *read_all(const char *path, size_t *len)
     char *buf;
     size_t n;
     if (f == NULL) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     size = ftell(f);
     rewind(f);
     if (size < 0 || size > 2 * 1024 * 1024) { fclose(f); return NULL; }
     buf = (char *)a98_alloc((size_t)size + 1);
     if (buf == NULL) { fclose(f); return NULL; }
     n = fread(buf, 1, (size_t)size, f);
+    if (n != (size_t)size || ferror(f)) { a98_free(buf); fclose(f); return NULL; }
     fclose(f);
     buf[n] = '\0';
     if (len != NULL) *len = n;
@@ -188,6 +190,7 @@ int skills_scan(const char *workspace, SkillList *list)
 
     skills_free(list);
     if (skills_dir(workspace, dir, sizeof(dir)) != 0) return 0;
+    if (a98_path_is_reparse(dir)) return 0;
     if (snprintf(pattern, sizeof(pattern), "%s\\*.md", dir) >= (int)sizeof(pattern))
         return 0;
     h = FindFirstFileA(pattern, &fd);
@@ -202,6 +205,7 @@ int skills_scan(const char *workspace, SkillList *list)
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (snprintf(path, sizeof(path), "%s\\%s", dir, fd.cFileName) >= (int)sizeof(path))
             continue;
+        if (a98_path_is_reparse(path)) continue;
         text = read_all(path, &len);
         if (text == NULL) continue;
         if (parse_skill(text, len, path, &s) == 0) {
@@ -250,27 +254,70 @@ int skills_save(const char *workspace, const char *name,
         set_err(err, errcap, "workspace path is too long");
         return -1;
     }
-    CreateDirectoryA(dir, NULL);
+    if (a98_path_is_reparse(dir)) {
+        set_err(err, errcap, "skills directory is a reparse point");
+        return -1;
+    }
+    if (!CreateDirectoryA(dir, NULL)) {
+        /* ERROR_ALREADY_EXISTS is fine; verify it's a directory */
+        DWORD attr = GetFileAttributesA(dir);
+        if (attr == 0xFFFFFFFFUL || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            set_err(err, errcap, "cannot create skills directory: %s", dir);
+            return -1;
+        }
+    }
     if (snprintf(path, sizeof(path), "%s\\%s.md", dir, name) >= (int)sizeof(path)) {
         set_err(err, errcap, "skill path is too long");
         return -1;
     }
-    f = fopen(path, "wb");
-    if (f == NULL) { set_err(err, errcap, "cannot write skill file: %s", path); return -1; }
-
-    /* Write frontmatter. Content from the model is UTF-8; write bytes as-is
-     * so CJK descriptions stay intact. */
-    fprintf(f, "---\r\nname: %s\r\ndescription: ", name);
-    local = description != NULL ? (char *)description : (char *)"";
-    /* strip CR/LF from description so it stays one line */
-    fputc('"', f);
-    for (i = 0; local[i] != '\0'; i++) {
-        if (local[i] == '\r' || local[i] == '\n') continue;
-        fputc(local[i], f);
+    if (a98_path_is_reparse(path)) {
+        set_err(err, errcap, "skill file is a reparse point");
+        return -1;
     }
-    fprintf(f, "\"\r\n---\r\n");
-    for (i = 0; src[i] != '\0'; i++) fputc(src[i], f);
-    fclose(f);
+    /* Write to temp then checked rename; never truncate live file. */
+    {
+        char tmp[A98_MAX_PATH + 8];
+        char bak[A98_MAX_PATH + 8];
+        int ok = 1, had = 0;
+        if (snprintf(tmp, sizeof(tmp), "%s.a98tmp", path) >= (int)sizeof(tmp)) {
+            set_err(err, errcap, "skill path too long"); return -1;
+        }
+        snprintf(bak, sizeof(bak), "%s.a98bak", path);
+        if (GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES ||
+            GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+            set_err(err, errcap, "temporary or recovery file already exists: %s", path);
+            return -1;
+        }
+        f = fopen(tmp, "wb");
+        if (f == NULL) { set_err(err, errcap, "cannot write skill file: %s", path); return -1; }
+
+        /* Write frontmatter. Content from the model is UTF-8; write bytes as-is
+         * so CJK descriptions stay intact. */
+        if (fprintf(f, "---\r\nname: %s\r\ndescription: ", name) < 0) ok = 0;
+        local = description != NULL ? (char *)description : (char *)"";
+        /* strip CR/LF and quotes from description so it stays one line + valid */
+        if (ok && fputc('"', f) == EOF) ok = 0;
+        for (i = 0; ok && local[i] != '\0'; i++) {
+            if (local[i] == '\r' || local[i] == '\n') continue;
+            if (local[i] == '"') continue;   /* don't break frontmatter quoting */
+            if (fputc(local[i], f) == EOF) { ok = 0; break; }
+        }
+        if (ok && fprintf(f, "\"\r\n---\r\n") < 0) ok = 0;
+        for (i = 0; ok && src[i] != '\0'; i++) if (fputc(src[i], f) == EOF) { ok = 0; break; }
+        if (fclose(f) != 0) ok = 0;
+        if (!ok) { remove(tmp); set_err(err, errcap, "failed to write skill file (disk full?)"); return -1; }
+
+        if (GetFileAttributesA(path) != 0xFFFFFFFFUL) had = 1;
+        if (had && !MoveFileA(path, bak)) { remove(tmp); set_err(err, errcap, "cannot replace skill file"); return -1; }
+        if (!MoveFileA(tmp, path)) {
+            if (had && !MoveFileA(bak, path)) {
+                set_err(err, errcap, "cannot replace skill file; original retained at %s", bak);
+                return -1;
+            }
+            remove(tmp); set_err(err, errcap, "cannot replace skill file"); return -1;
+        }
+        if (had) remove(bak);
+    }
     return 0;
 }
 
@@ -285,6 +332,10 @@ int skills_delete(const char *workspace, const char *name,
     if (skills_dir(workspace, dir, sizeof(dir)) != 0 ||
         snprintf(path, sizeof(path), "%s\\%s.md", dir, name) >= (int)sizeof(path)) {
         set_err(err, errcap, "skill path is too long");
+        return -1;
+    }
+    if (a98_path_is_reparse(dir) || a98_path_is_reparse(path)) {
+        set_err(err, errcap, "refusing to delete a skill through a reparse point");
         return -1;
     }
     if (!DeleteFileA(path)) {

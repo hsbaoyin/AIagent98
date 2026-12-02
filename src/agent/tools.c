@@ -11,6 +11,9 @@
 #include "../../third_party/cjson/cJSON.h"
 
 #include <windows.h>
+#ifndef FILE_ATTRIBUTE_REPARSE_POINT
+#define FILE_ATTRIBUTE_REPARSE_POINT 0x400
+#endif
 #include <ctype.h>
 #include <string.h>
 #include <stdio.h>
@@ -159,7 +162,9 @@ static char *read_text_file(const char *path, size_t max_len, size_t *out_len,
     long size;
     char *buf;
     size_t n;
+    size_t wanted;
     size_t i;
+    int io_bad;
 
     *truncated = 0;
     f = fopen(path, "rb");
@@ -189,8 +194,15 @@ static char *read_text_file(const char *path, size_t max_len, size_t *out_len,
         set_err(err, errcap, "out of memory");
         return NULL;
     }
-    n = fread(buf, 1, (size_t)size, f);
-    fclose(f);
+    wanted = (size_t)size;
+    n = fread(buf, 1, wanted, f);
+    io_bad = ferror(f) || n != wanted;
+    if (fclose(f) != 0) io_bad = 1;
+    if (io_bad) {
+        a98_free(buf);
+        set_err(err, errcap, "short or failed read: %s", path);
+        return NULL;
+    }
     buf[n] = '\0';
     /* Scan the whole buffer for NUL bytes, not just the first 8 KiB: a file
      * with an early zero would be handed to strlen-style converters
@@ -267,6 +279,7 @@ typedef struct {
     int max_lines;
     DWORD size;
     FILETIME mtime;
+    unsigned long hash;     /* content fingerprint (FNV-1a); Win9x FAT 2s + size is not enough */
     int used;
 } ReadCacheEntry;
 
@@ -280,11 +293,17 @@ void tools_read_cache_clear(void)
     }
 }
 
-static void read_cache_fingerprint(const char *path, DWORD *size, FILETIME *mtime)
+static void read_cache_fingerprint(const char *path, DWORD *size, FILETIME *mtime,
+                                  unsigned long *hash)
 {
     HANDLE h;
+    FILE *f;
+    unsigned char buf[4096];
+    size_t n;
+    unsigned long hv = 2166136261UL;   /* FNV-1a 32 */
 
     *size = 0;
+    *hash = hv;
     memset(mtime, 0, sizeof(*mtime));
     h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -292,11 +311,21 @@ static void read_cache_fingerprint(const char *path, DWORD *size, FILETIME *mtim
     GetFileTime(h, NULL, NULL, mtime);
     *size = GetFileSize(h, NULL);
     CloseHandle(h);
+    /* Content fingerprint, independent of FAT 2s mtime / same-size writes. */
+    f = fopen(path, "rb");
+    if (f != NULL) {
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            size_t i;
+            for (i = 0; i < n; i++) { hv ^= buf[i]; hv *= 16777619UL; }
+        }
+        fclose(f);
+    }
+    *hash = hv;
 }
 
 static ReadCacheEntry *read_cache_find(const char *path, int start_line,
                                        int max_lines, DWORD size,
-                                       const FILETIME *mtime)
+                                       const FILETIME *mtime, unsigned long hash)
 {
     int i;
 
@@ -306,7 +335,8 @@ static ReadCacheEntry *read_cache_find(const char *path, int start_line,
         if (strcmp(e->path, path) == 0 && e->start_line == start_line &&
             e->max_lines == max_lines && e->size == size &&
             e->mtime.dwLowDateTime == mtime->dwLowDateTime &&
-            e->mtime.dwHighDateTime == mtime->dwHighDateTime) {
+            e->mtime.dwHighDateTime == mtime->dwHighDateTime &&
+            e->hash == hash) {
             return e;
         }
     }
@@ -314,7 +344,7 @@ static ReadCacheEntry *read_cache_find(const char *path, int start_line,
 }
 
 static void read_cache_remember(const char *path, int start_line, int max_lines,
-                                DWORD size, const FILETIME *mtime)
+                                DWORD size, const FILETIME *mtime, unsigned long hash)
 {
     int i;
     int slot = 0;
@@ -332,6 +362,7 @@ static void read_cache_remember(const char *path, int start_line, int max_lines,
     e->max_lines = max_lines;
     e->size = size;
     e->mtime = *mtime;
+    e->hash = hash;
     e->used = 1;
 }
 
@@ -377,13 +408,14 @@ static int tool_read_file(Agent *a, cJSON *args, Str *out, char *err, size_t err
     {
         DWORD fingerprint_size;
         FILETIME fingerprint_time;
+        unsigned long fingerprint_hash = 0;
         ReadCacheEntry *cached;
         int use_cache = a != NULL && a->cfg != NULL && a->cfg->read_cache;
 
         if (use_cache) {
-            read_cache_fingerprint(path, &fingerprint_size, &fingerprint_time);
+            read_cache_fingerprint(path, &fingerprint_size, &fingerprint_time, &fingerprint_hash);
             cached = read_cache_find(path, start_line, max_lines,
-                                     fingerprint_size, &fingerprint_time);
+                                     fingerprint_size, &fingerprint_time, fingerprint_hash);
             if (cached != NULL) {
                 str_append_cstr(out,
                     "[unchanged since the previous read in this conversation; "
@@ -401,7 +433,7 @@ static int tool_read_file(Agent *a, cJSON *args, Str *out, char *err, size_t err
         }
         if (use_cache) {
             read_cache_remember(path, start_line, max_lines,
-                                fingerprint_size, &fingerprint_time);
+                                fingerprint_size, &fingerprint_time, fingerprint_hash);
         }
     }
 
@@ -549,9 +581,12 @@ static char *utf8_to_local_lossless(const char *text)
  * or the write failed halfway.
  *
  * The swap is a pair of MoveFileA calls, which Windows 9x supports; no
- * MoveFileEx is needed.  A leftover `path.bak` (including ones created by the
- * old apply_patch backup scheme) is recycled, so repeated writes to the same
- * file never fail on a stale backup.
+ * MoveFileEx is needed.  On Win9x this is NOT guaranteed atomic; it is best-
+ * effort with rollback.  A transient `path.a98bak` is used only for rollback
+ * and removed on success; a pre-existing user `path.bak` is never read,
+ * written, or deleted.  If rollback itself fails, both `path.a98bak` and the
+ * temporary copy are left on disk and their locations are reported.  (Not
+ * absolutely atomic; see audit.)
  */
 static int write_file_replace(const char *path, const char *payload,
                               size_t payload_len, int text_mode,
@@ -562,8 +597,15 @@ static int write_file_replace(const char *path, const char *payload,
     FILE *f;
 
     if (snprintf(tmp, sizeof(tmp), "%s.a98tmp", path) >= (int)sizeof(tmp) ||
-        snprintf(bak, sizeof(bak), "%s.bak", path) >= (int)sizeof(bak)) {
+        snprintf(bak, sizeof(bak), "%s.a98bak", path) >= (int)sizeof(bak)) {
         set_err(err, errcap, "path too long");
+        return -1;
+    }
+    /* Fixed sibling names are deliberately fail-closed: never truncate a
+     * leftover temp file or discard a recovery copy from an earlier run. */
+    if (GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES ||
+        GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+        set_err(err, errcap, "temporary or recovery file already exists for %s", path);
         return -1;
     }
     f = fopen(tmp, "wb");
@@ -593,14 +635,22 @@ static int write_file_replace(const char *path, const char *payload,
         set_err(err, errcap, "cannot write %s", path);
         return -1;
     }
-    remove(bak);
+    /* `bak` is transient and distinct from the user's persistent `.bak`.
+     * Existing recovery copies are never removed or overwritten. */
     if (MoveFileA(path, bak)) {
         if (!MoveFileA(tmp, path)) {
-            /* Put the original back; the temp copy stays for inspection. */
-            MoveFileA(bak, path);
-            set_err(err, errcap, "cannot replace %s", path);
+            /* Put the original back; on rollback failure keep BOTH copies. */
+            if (!MoveFileA(bak, path)) {
+                set_err(err, errcap,
+                        "cannot replace %s; original kept at %s, new at %s",
+                        path, bak, tmp);
+                return -1;
+            }
+            remove(tmp);
+            set_err(err, errcap, "cannot replace %s; original restored", path);
             return -1;
         }
+        /* Full success: drop our transient backup.  The original is safe. */
         remove(bak);
     } else if (GetLastError() == ERROR_FILE_NOT_FOUND ||
                GetLastError() == ERROR_PATH_NOT_FOUND) {
@@ -852,13 +902,18 @@ static void search_file(const char *full, const char *rel, const char *pattern,
         /* second pass: emit matches with context */
         {
             int i;
+            int safe_context = context;
+            if (safe_context < 0) safe_context = 0;
+            if (safe_context > 100) safe_context = 100;   /* clamp context */
             for (i = 0; i < nhits && *remaining > 0; i++) {
-                int lo = hits[i] - context;
-                int hi = hits[i] + context;
+                int hit = hits[i];
+                int lo = (hit > safe_context) ? (hit - safe_context) : 1;
+                int hi = (hit < total_lines - safe_context) ? (hit + safe_context) : total_lines;
                 int l;
                 if (lo < 1) lo = 1;
+                if (hi > total_lines) hi = total_lines;
                 for (l = lo; l <= hi && *remaining > 0; l++) {
-                    grep_emit_line(data, len, l, rel, l, l == hits[i], out);
+                    grep_emit_line(data, len, l, rel, l, l == hit, out);
                     (*remaining)--;
                 }
             }
@@ -897,7 +952,10 @@ static void search_dir(const char *dir, const char *rel_prefix, const char *patt
             if (name_in_list(fd.cFileName, skip_dirs)) {
                 continue;
             }
+            /* don't follow reparse-point directories out of the sandbox */
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
             a98_path_join(full, sizeof(full), dir, fd.cFileName);
+            if (a98_path_is_reparse(full)) continue;
             if (rel_prefix[0] != '\0') {
                 snprintf(rel, sizeof(rel), "%s\\%s", rel_prefix, fd.cFileName);
             } else {
@@ -925,8 +983,6 @@ static int tool_search_files(Agent *a, cJSON *args, Str *out, char *err, size_t 
     const char *pattern = arg_str(args, "pattern", NULL);
     int max_results = json_int(args, "max_results", 50);
     int case_sensitive = json_bool(args, "case_sensitive", 0);
-    int regex = json_bool(args, "regex", 0);
-    int context = json_int(args, "context", 0);
     int remaining;
     const char *prefix = "";
 
@@ -1387,6 +1443,24 @@ static int tool_rmdir(Agent *a, cJSON *args, Str *out, char *err, size_t errcap)
         FindClose(h);
     }
     if (!empty) { set_err(err, errcap, "directory is not empty: %s", user); return -1; }
+    /* Refuse removing the workspace root. */
+    {
+        char root[A98_MAX_PATH * 2];
+        DWORD rn = GetFullPathNameA(a->workspace[0] ? a->workspace : ".", sizeof(root), root, NULL);
+        size_t rl = (rn > 0 && rn < sizeof(root)) ? strlen(root) : 0;
+        size_t nl = strlen(path);
+        while (rl > 0 && (root[rl-1]=='\\'||root[rl-1]=='/')) root[--rl]='\0';
+        while (nl > 0 && (path[nl-1]=='\\'||path[nl-1]=='/')) nl--;
+        /* nl truncation compare on a copy */
+        {
+            char norm[A98_MAX_PATH]; size_t k = nl < sizeof(norm)-1 ? nl : sizeof(norm)-1;
+            memcpy(norm, path, k); norm[k]='\0';
+            if (rl > 0 && k == rl && a98_strncasecmp(norm, root, rl) == 0) {
+                set_err(err, errcap, "refusing to delete the workspace root"); return -1;
+            }
+        }
+    }
+    if (a->workspace[0] == '\0') { set_err(err, errcap, "no workspace"); return -1; }
     if (!RemoveDirectoryA(path)) {
         set_err(err, errcap, "cannot rmdir %s (error %lu)", user, (unsigned long)GetLastError()); return -1;
     }
@@ -1403,6 +1477,10 @@ static int rmdir_tree(const char *dir, char *err, size_t errcap)
         do {
             if (!strcmp(fd.cFileName, ".") || !strcmp(fd.cFileName, "..")) continue;
             a98_path_join(full, sizeof(full), dir, fd.cFileName);
+            /* Never recurse into / delete through NTFS junctions or symlinks:
+             * a reparse point can redirect to a target outside the workspace. */
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            if (a98_path_is_reparse(full)) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 if (rmdir_tree(full, err, errcap) != 0) { FindClose(h); return -1; }
             } else {
@@ -1604,23 +1682,54 @@ static int tool_append_file(Agent *a, cJSON *args, Str *out, char *err, size_t e
     if (tools_resolve_path(a, user, path, sizeof(path), err, errcap) != 0) return -1;
     if (a98_path_is_dir(path)) { set_err(err, errcap, "is a directory"); return -1; }
     a98_path_dirname(path, dir, sizeof(dir)); a98_path_mkdirs(dir);
-    f = fopen(path, "ab");
-    if (!f) { set_err(err, errcap, "cannot open for append"); return -1; }
+    /* Transactional append: append to a temp sibling, checked, then swap in.
+     * The live file is never partially appended. */
     text_mode = !path_is_binary(path);
     payload = content; payload_len = len;
-    if (text_mode) {
-        local = utf8_to_local_lossless(content);
-        if (local) { payload = local; payload_len = strlen(local); }
-        if (write_text_dos(f, payload, payload_len, &written) != 0) {
-            fclose(f); a98_free(local); set_err(err, errcap, "short write"); return -1;
+    {
+        char tmp[A98_MAX_PATH + 8];
+        char bak[A98_MAX_PATH + 8];
+        int had_original = 0;
+        if (snprintf(tmp, sizeof(tmp), "%s.a98tmp", path) >= (int)sizeof(tmp)) {
+            set_err(err, errcap, "path too long"); return -1;
         }
-    } else {
-        if (payload_len && fwrite(payload,1,payload_len,f) != payload_len) {
-            fclose(f); a98_free(local); set_err(err, errcap, "short write"); return -1;
+        snprintf(bak, sizeof(bak), "%s.a98bak", path);
+        if (GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES ||
+            GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+            set_err(err, errcap, "temporary or recovery file already exists for %s", path);
+            return -1;
         }
-        written = payload_len;
+        if (a98_path_exists(path)) {
+            if (!CopyFileA(path, tmp, FALSE)) { set_err(err, errcap, "cannot stage append"); return -1; }
+            had_original = 1;
+        }
+        f = fopen(tmp, "ab");
+        if (!f) { remove(tmp); set_err(err, errcap, "cannot open for append"); return -1; }
+        if (text_mode) {
+            local = utf8_to_local_lossless(content);
+            if (local) { payload = local; payload_len = strlen(local); }
+            if (write_text_dos(f, payload, payload_len, &written) != 0) {
+                fclose(f); remove(tmp); a98_free(local); set_err(err, errcap, "short write"); return -1;
+            }
+        } else {
+            if (payload_len && fwrite(payload,1,payload_len,f) != payload_len) {
+                fclose(f); remove(tmp); a98_free(local); set_err(err, errcap, "short write"); return -1;
+            }
+            written = payload_len;
+        }
+        if (fclose(f) != 0) { remove(tmp); a98_free(local); set_err(err, errcap, "cannot flush append; file may be incomplete"); return -1; }
+        a98_free(local); local = NULL;
+        /* swap in with backup + rollback */
+        if (had_original && !MoveFileA(path, bak)) { remove(tmp); set_err(err, errcap, "cannot replace %s", path); return -1; }
+        if (!MoveFileA(tmp, path)) {
+            if (had_original && !MoveFileA(bak, path)) {
+                set_err(err, errcap, "cannot replace %s; original retained at %s", path, bak);
+                return -1;
+            }
+            remove(tmp); set_err(err, errcap, "cannot replace %s", path); return -1;
+        }
+        if (had_original) remove(bak);
     }
-    fclose(f); a98_free(local);
     str_appendf(out, "Appended %lu bytes to %s\n", (unsigned long)written, user); return 0;
 }
 
@@ -1698,7 +1807,9 @@ static void tree_walk(const char *dir, const char *prefix, Str *out, int depth, 
         (*remaining)--;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             char np[128];
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; /* don't follow reparse */
             a98_path_join(full, sizeof(full), dir, fd.cFileName);
+            if (a98_path_is_reparse(full)) continue;
             snprintf(np, sizeof(np), "%s  ", prefix);
             tree_walk(full, np, out, depth+1, max_depth, remaining);
         }
@@ -1834,12 +1945,16 @@ static int tool_session_info(Agent *a, cJSON *args, Str *out, char *err, size_t 
     str_appendf(out, "shell: %s\n",
                 a->cfg != NULL && (a->cfg->allow_shell || a->cfg->full_access)
                 ? "enabled" : "disabled");
-    str_append_cstr(out, "tools: list_dir read_file write_file search_files run_command "
-                   "mkdir delete_file rmdir rmdir_force move_file copy_file append_file "
-                   "edit file_info touch set_attr tree wc which glob grep head tail "
-                   "diff checksum disk_info env session_info todo_read todo_write apply_patch "
-                   "build replace_across outline restore snapshot hexdump "
-                   "http_request http_download dns_resolve tcp_probe web_search gist_upload\n");
+    {
+        int count = 0, i;
+        const ToolDef *all = tools_all(&count);
+        str_appendf(out, "tools (%d):", count);
+        for (i = 0; i < count; i++) {
+            str_append_cstr(out, " ");
+            str_append_cstr(out, all[i].name);
+        }
+        str_append_cstr(out, "\n");
+    }
     return 0;
 }
 
@@ -1886,7 +2001,9 @@ static void glob_walk(const char *dir, const char *rel, const char *pat, int *re
             if (glob_match(pat, fd.cFileName) || glob_match(pat, r)) {
                 str_appendf(out, "[DIR]  %s\n", r); (*rem)--;
             }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; /* don't follow reparse */
             a98_path_join(full, sizeof(full), dir, fd.cFileName);
+            if (a98_path_is_reparse(full)) continue;
             glob_walk(full, r, pat, rem, out, depth+1);
         } else if (glob_match(pat, fd.cFileName) || glob_match(pat, r)) {
             str_appendf(out, "[FILE] %s\n", r); (*rem)--;
@@ -1949,7 +2066,9 @@ static void grep_walk(const char *dir, const char *rel_prefix, const char *patte
             if (skip) {
                 continue;
             }
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue; /* don't follow reparse */
             a98_path_join(full, sizeof(full), dir, fd.cFileName);
+            if (a98_path_is_reparse(full)) continue;
             if (rel_prefix[0] != '\0') {
                 snprintf(rel, sizeof(rel), "%s\\%s", rel_prefix, fd.cFileName);
             } else {
@@ -2131,7 +2250,9 @@ static int tool_checksum(Agent *a, cJSON *args, Str *out, char *err, size_t errc
         for (i=0;i<n;i++) crc = table[(crc^buf[i])&0xFFu]^(crc>>8);
         total += (unsigned long)n;
     }
-    fclose(f); crc^=0xFFFFFFFFu;
+    if (ferror(f)) { fclose(f); set_err(err,errcap,"read failed: %s",user); return -1; }
+    if (fclose(f) != 0) { set_err(err,errcap,"close failed: %s",user); return -1; }
+    crc^=0xFFFFFFFFu;
     str_appendf(out,"path: %s\nsize: %lu\ncrc32: %08lX\n", user, total, crc); return 0;
 }
 
@@ -2247,9 +2368,23 @@ static int tool_apply_patch(Agent *a, cJSON *args, Str *out, char *err, size_t e
     {
         const char *payload = local ? local : result;
         size_t payload_len = local ? strlen(local) : rlen;
-        /* Swap-in replace instead of truncate-then-write; also removes the
-         * old CopyFileA(path, bak, TRUE) backup that made every second
-         * apply_patch to the same file fail on the stale .bak. */
+        /* Swap-in replace; keep a persistent `.bak` of the original for
+         * `restore`.  `write_file_replace` uses a separate `.a98bak` for
+         * rollback and never touches `.bak`.  If `.bak` already exists,
+         * do NOT overwrite it (don't destroy user backups). */
+        {
+            char bak[A98_MAX_PATH + 8];
+            snprintf(bak, sizeof(bak), "%s.bak", path);
+            if (GetFileAttributesA(bak) == INVALID_FILE_ATTRIBUTES) {
+                if (!CopyFileA(path, bak, FALSE)) {
+                    DWORD e = GetLastError();
+                    a98_free(local); a98_free(result);
+                    set_err(err, errcap, "cannot preserve patch backup %s (error %lu)",
+                            bak, (unsigned long)e);
+                    return -1;
+                }
+            }
+        }
         if (write_file_replace(path, payload, payload_len, text_mode,
                                &written, err, errcap) != 0) {
             a98_free(local); a98_free(result); return -1;
@@ -2359,7 +2494,7 @@ static const ToolDef g_tools[] = {
      schema_search, 0, tool_search_files},
     {"run_command", "Run a shell command (optional cwd). Requires user approval.",
      schema_run_command, 1, tool_run_command},
-    {"mkdir", "Create a directory (and parents).", schema_mkdir, 0, tool_mkdir},
+    {"mkdir", "Create a directory (and parents). Requires approval.", schema_mkdir, 1, tool_mkdir},
     {"delete_file", "Delete a file. Requires approval.", schema_delete_file, 1, tool_delete_file},
     {"rmdir", "Remove an empty directory. Requires approval.", schema_rmdir, 1, tool_rmdir},
     {"rmdir_force", "Recursively delete a directory; requires confirm=true. Requires approval.", schema_rmdir_force, 1, tool_rmdir_force},
@@ -2368,14 +2503,14 @@ static const ToolDef g_tools[] = {
     {"append_file", "Append text to a file. Requires approval.", schema_append_file, 1, tool_append_file},
     {"edit", "Exact string replacement (OpenCode-style). Requires approval.", schema_edit, 1, tool_edit},
     {"apply_patch", "Apply multi-hunk SEARCH/REPLACE patch. Requires approval.", schema_apply_patch, 1, tool_apply_patch},
-    {"touch", "Create empty file or update timestamp.", schema_touch, 0, tool_touch},
+    {"touch", "Create empty file or update timestamp. Requires approval.", schema_touch, 1, tool_touch},
     {"file_info", "File type, size, mtime, attributes.", schema_file_info, 0, tool_file_info},
     {"set_attr", "Set readonly/hidden/archive/system. Requires approval.", schema_set_attr, 1, tool_set_attr},
     {"tree", "Directory tree listing.", schema_tree, 0, tool_tree},
     {"wc", "Count lines, words, bytes.", schema_wc, 0, tool_wc},
     {"which", "Find executable on PATH.", schema_which, 0, tool_which},
     {"glob", "Find paths by * and ? pattern.", schema_glob, 0, tool_glob},
-    {"grep", "Search file contents (literal).", schema_grep, 0, tool_grep},
+    {"grep", "Search file contents; literal or regex=true (. * + ? ^ $); context=N.", schema_grep, 0, tool_grep},
     {"head", "First N lines of a file.", schema_head, 0, tool_head},
     {"tail", "Last N lines of a file.", schema_tail, 0, tool_tail},
     {"diff", "Line-by-line file comparison.", schema_diff, 0, tool_diff},
@@ -2391,11 +2526,11 @@ static const ToolDef g_tools[] = {
     {"replace_across", "Search-and-replace across many files (dry-run by default).", schema_replace_across, 0, tool_replace_across_run},
     {"outline", "List function and #define definitions in a source file.", schema_outline, 0, tool_outline_run},
     {"restore", "Restore a file from its .bak backup. Requires approval.", schema_restore, 1, tool_restore_run},
-    {"snapshot", "Copy the whole workspace to a timestamped folder.", schema_snapshot, 0, tool_snapshot_run},
+    {"snapshot", "Copy the whole workspace to a timestamped folder. Requires approval.", schema_snapshot, 1, tool_snapshot_run},
     {"hexdump", "Show a binary file as offset/hex/ASCII dump.", schema_hexdump, 0, tool_hexdump_run},
     /* Extended network tools (gated by [net] allow=1) */
     {"http_request", "Make an HTTP(S) request. Needs [net] allow=1.", schema_http_request, 0, tool_http_request_run},
-    {"http_download", "Download a URL to a workspace file. Needs [net] allow=1.", schema_http_download, 0, tool_http_download_run},
+    {"http_download", "Download a URL to a workspace file. Needs [net] allow=1. Requires approval.", schema_http_download, 1, tool_http_download_run},
     {"dns_resolve", "Resolve a hostname. Needs [net] allow=1.", schema_dns_resolve, 0, tool_dns_resolve_run},
     {"tcp_probe", "Test host:port reachability. Needs [net] allow=1.", schema_tcp_probe, 0, tool_tcp_probe_run},
     {"web_search", "Search the web. Needs [net] allow=1.", schema_web_search, 0, tool_web_search_run},
@@ -2481,9 +2616,16 @@ const ToolDef *tools_find(const char *name)
 /* Redact secrets before logging tool args or HTTP headers */
 static void redact_secrets(char *buf)
 {
+    /* Case-insensitive key list; values are masked until a structural delimiter.
+     * `Bearer `/`Basic ` scheme words after a key are skipped so the token
+     * itself is masked.  Over-masking is acceptable in logs. */
     static const char *keys[] = {
-        "api_key", "apikey", "api-key", "authorization", "password", "passwd",
-        "token", "secret", "access_key", "private_key", NULL
+        "api_key", "apikey", "api-key", "api-key", "x-api-key",
+        "authorization", "proxy-authorization", "bearer", "basic",
+        "password", "passwd", "secret", "secret_key", "secret-key",
+        "token", "access_token", "refresh_token", "access_key", "private_key",
+        "github_token", "github-token", "cookie", "set-cookie",
+        NULL
     };
     char *p;
     int i;
@@ -2492,14 +2634,38 @@ static void redact_secrets(char *buf)
     }
     for (i = 0; keys[i] != NULL; i++) {
         p = buf;
-        while ((p = strstr(p, keys[i])) != NULL) {
-            char *v = p + strlen(keys[i]);
-            /* skip spaces quotes colon */
-            while (*v == ' ' || *v == '\"' || *v == '\'' || *v == ':' || *v == '=') {
+        while ((p = (char *)stristr_local(p, keys[i])) != NULL) {
+            size_t klen = strlen(keys[i]);
+            char *v = p + klen;
+            /* require key boundary so "monkey"/"tokenize" are not matched */
+            {
+                unsigned char before = (p == buf) ? 0 : (unsigned char)p[-1];
+                unsigned char after = (unsigned char)v[0];
+                int b_ok = !(isalnum(before) || before == '_' || before == '-');
+                int a_ok = !(isalnum(after) || after == '_' || after == '-');
+                if (!b_ok || !a_ok) { p = p + klen; continue; }
+            }
+            /* skip spaces quotes colon equals */
+            while (*v == ' ' || *v == '\t' || *v == '\"' || *v == '\'' || *v == ':' || *v == '=') {
                 v++;
             }
-            while (*v && *v != '\"' && *v != '\'' && *v != ',' && *v != ' ' &&
-                   *v != '}' && *v != '\r' && *v != '\n' && *v != '&') {
+            /* skip an auth scheme word (Bearer/Basic/...) then space */
+            {
+                const char *scheme[] = { "Bearer", "Basic", "Token", "Digest", NULL };
+                int si;
+                for (si = 0; scheme[si] != NULL; si++) {
+                    size_t sl = strlen(scheme[si]);
+                    if (a98_strncasecmp(v, scheme[si], sl) == 0 &&
+                        (v[sl] == ' ' || v[sl] == '\t')) {
+                        v += sl;
+                        while (*v == ' ' || *v == '\t') v++;
+                        break;
+                    }
+                }
+            }
+            /* mask value until a structural delimiter (not space) */
+            while (*v && *v != '\"' && *v != '\'' && *v != ',' &&
+                   *v != '}' && *v != ']' && *v != '&' && *v != '\r' && *v != '\n') {
                 *v++ = '*';
             }
             p = v;
@@ -2590,12 +2756,24 @@ void tools_format_confirm(const char *name, const char *args_json,
     } else if (strcmp(n, "http_request") == 0) {
         const char *u = args ? json_string(args, "url") : NULL;
         const char *m = args ? json_string(args, "method") : NULL;
-        d = (m != NULL && a98_strcasecmp(m, "GET") != 0 &&
-             a98_strcasecmp(m, "HEAD") != 0) ? 2 : 0;
+        const char *of = args ? json_string(args, "out_file") : NULL;
+        int sends = (m != NULL && a98_strcasecmp(m, "GET") != 0 &&
+                     a98_strcasecmp(m, "HEAD") != 0);
+        int writes = (of != NULL && of[0] != '\0');
+        d = (sends || writes) ? 2 : 0;
         snprintf(line, sizeof(line),
-                 "HTTP %s request\n  url: %s",
-                 m ? m : "GET", u ? u : "?");
-    } else if (strcmp(n, "http_download") == 0 || strcmp(n, "web_search") == 0 ||
+                 "HTTP %s request\n  url: %s%s%s",
+                 m ? m : "GET", u ? u : "?",
+                 writes ? "\n  save to: " : "",
+                 writes ? (of ? of : "") : "");
+    } else if (strcmp(n, "http_download") == 0) {
+        const char *u = args ? json_string(args, "url") : NULL;
+        const char *p = args ? json_string(args, "path") : NULL;
+        d = 1;
+        snprintf(line, sizeof(line),
+                 "Network download + write file\n  url: %s\n  path: %s",
+                 u ? u : "?", p ? p : "?");
+    } else if (strcmp(n, "web_search") == 0 ||
                strcmp(n, "dns_resolve") == 0 || strcmp(n, "tcp_probe") == 0) {
         const char *u = args ? json_string(args, "url") : NULL;
         if (u == NULL) u = args ? json_string(args, "host") : NULL;
@@ -2634,8 +2812,21 @@ void tools_format_confirm(const char *name, const char *args_json,
 
     {
         const char *tag = d >= 2 ? "[HIGH RISK] " : (d == 1 ? "[WRITE] " : "");
-        snprintf(out, outcap, "%s%s\n\nRaw args:\n%s",
-                 tag, line, args_json ? args_json : "{}");
+        /* Redact secrets in the args shown to the user; never dump raw args. */
+        {
+            size_t inlen = args_json ? strlen(args_json) : 0;
+            char *red = (char *)a98_alloc(inlen + 1);
+            if (red != NULL) {
+                memcpy(red, args_json ? args_json : "{}", inlen + 1);
+                red[inlen] = '\0';
+                redact_secrets(red);
+                snprintf(out, outcap, "%s%s\n\nArgs (secrets redacted):\n%s",
+                         tag, line, red);
+                a98_free(red);
+            } else {
+                snprintf(out, outcap, "%s%s", tag, line);
+            }
+        }
     }
     if (danger != NULL) {
         *danger = d;
@@ -2651,7 +2842,7 @@ int tools_tool_is_writer(const char *name)
         "write_file", "append_file", "edit", "apply_patch", "delete_file",
         "rmdir", "rmdir_force", "mkdir", "move_file", "copy_file", "touch",
         "set_attr", "replace_across", "restore", "snapshot", "todo_write",
-        "http_download", "save_skill", NULL
+        "http_download", "http_request", "save_skill", NULL
     };
     int i;
 
@@ -2709,7 +2900,10 @@ int tools_execute(Agent *a, const char *name, const char *args_json,
         log_info("tool %s args=%s", def->name, logbuf);
     }
     rc = def->run(a, args, out, err, errcap);
-    if (rc == 0 && tools_tool_is_writer(name)) {
+    if (rc == 0 && (tools_tool_is_writer(name) ||
+                    strcmp(name, "run_command") == 0 ||
+                    strcmp(name, "build") == 0)) {
+        /* Conservative: anything that may touch files invalidates read cache. */
         tools_read_cache_clear();
     }
     cJSON_Delete(args);

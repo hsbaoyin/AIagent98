@@ -43,9 +43,10 @@ static unsigned long long json_uint64(cJSON *obj, const char *name,
     double d;
     if (it == NULL || !cJSON_IsNumber(it)) return def;
     d = it->valuedouble;
+    if (d != d) return def;                 /* NaN */
     if (d < 0.0) return 0;
-    /* 2^63 is beyond signed 64-bit: treat as out of range. */
-    if (d >= 9223372036854775808.0) return def;
+    /* ULL max ~2^64; reject 2^64+ (and +inf). */
+    if (d >= 18446744073709551616.0) return def;
     return (unsigned long long)d;
 }
 
@@ -256,8 +257,8 @@ static int path_has_snapshots(const char *path)
     return 0;
 }
 
-static void walk_files(const char *dir, const char *prefix, FileFn fn, void *ctx,
-                       int depth)
+static int walk_files(const char *dir, const char *prefix, FileFn fn, void *ctx,
+                      int depth)
 {
     char pattern[A98_MAX_PATH + 8];
     char full[A98_MAX_PATH];
@@ -265,14 +266,14 @@ static void walk_files(const char *dir, const char *prefix, FileFn fn, void *ctx
     WIN32_FIND_DATAA fd;
     HANDLE h;
 
-    if (depth > 16) return;
+    if (depth > 16) return -1;
     /* Skip the whole .snapshots tree, wherever it appears in the path. */
-    if (path_has_snapshots(dir)) return;
+    if (path_has_snapshots(dir)) return 0;
 
     if (snprintf(pattern, sizeof(pattern), "%s\\*", dir) >= (int)sizeof(pattern))
-        return;
+        return -1;
     h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return -1;
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0)
             continue;
@@ -284,13 +285,27 @@ static void walk_files(const char *dir, const char *prefix, FileFn fn, void *ctx
         } else {
             snprintf(rel, sizeof(rel), "%s", fd.cFileName);
         }
+        /* don't recurse into reparse-point dirs (junction/symlink escape) */
+#ifndef FILE_ATTRIBUTE_REPARSE_POINT
+#define FILE_ATTRIBUTE_REPARSE_POINT 0x400
+#endif
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        if (a98_path_is_reparse(full)) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            walk_files(full, rel, fn, ctx, depth + 1);
+            if (walk_files(full, rel, fn, ctx, depth + 1) != 0) {
+                FindClose(h);
+                return -1;
+            }
         } else {
             fn(full, rel, ctx);
         }
     } while (FindNextFileA(h, &fd));
+    if (GetLastError() != ERROR_NO_MORE_FILES) {
+        FindClose(h);
+        return -1;
+    }
     FindClose(h);
+    return 0;
 }
 
 static int glob_match(const char *pat, const char *name)
@@ -327,25 +342,36 @@ typedef struct {
     int max_files;
     int files_hit;
     int replacements;
+    int scanned;
+    int skipped;
+    int failed;
     Str *out;
     char *err;
     size_t errcap;
 } ReplaceCtx;
+
+typedef struct { char *full; char *result; int count; } ReplaceChange;
 
 static char *file_to_utf8(const char *path, long *size)
 {
     FILE *f = fopen(path, "rb");
     char *raw;
     size_t n;
+    int io_bad;
     if (f == NULL) return NULL;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
     *size = ftell(f);
-    rewind(f);
-    if (*size < 0 || *size > 4 * 1024 * 1024) { fclose(f); return NULL; }
+    if (*size < 0 || *size > 4 * 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f); return NULL;
+    }
     raw = (char *)a98_alloc((size_t)*size + 1);
     if (raw == NULL) { fclose(f); return NULL; }
     n = fread(raw, 1, (size_t)*size, f);
-    fclose(f);
+    io_bad = n != (size_t)*size || ferror(f);
+    if (fclose(f) != 0) io_bad = 1;
+    if (io_bad) {
+        a98_free(raw); return NULL;
+    }
     raw[n] = '\0';
     {
         size_t i;
@@ -390,15 +416,37 @@ static int write_utf8_text(const char *path, const char *text)
         a98_free(local);
         return -1;
     }
-    /* Atomically replace the target. On Win9x MoveFile may fail when the
-     * destination exists, so remove it and retry before giving up. */
-    if (!MoveFileA(tmp, path)) {
-        DeleteFileA(path);
+    /* Replace the target with rollback.  NOT guaranteed atomic on Win9x.
+     * Never delete the only recovery copy: move original to a transient
+     * sibling `.a98bak`; on failure restore it; on rollback failure keep
+     * BOTH `.a98bak` and `.tmp`.  A pre-existing user `.bak` is untouched. */
+    {
+        char bak[A98_MAX_PATH + 32];
+        int had_original = 0;
+        snprintf(bak, sizeof(bak), "%s.a98bak", path);
+        if (GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileA(tmp);
+            a98_free(local);
+            return -1; /* preserve any recovery copy from an earlier run */
+        }
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) had_original = 1;
+        if (had_original) {
+            if (!MoveFileA(path, bak)) {
+                DeleteFileA(tmp); a98_free(local); return -1;
+            }
+        }
         if (!MoveFileA(tmp, path)) {
+            if (had_original) {
+                if (!MoveFileA(bak, path)) {
+                    /* rollback failed: keep recovery copies, report failure */
+                    a98_free(local); return -1;   /* leave `bak` and `tmp` on disk */
+                }
+            }
             DeleteFileA(tmp);
             a98_free(local);
             return -1;
         }
+        if (had_original) DeleteFileA(bak);
     }
     a98_free(local);
     return 0;
@@ -410,6 +458,105 @@ static int write_utf8_text(const char *path, const char *text)
 #define A98_REPL_MAX_COUNT  (16U * 1024U * 1024U)   /* number of matches */
 #define A98_REPL_MAX_RESULT (64U * 1024U * 1024U)   /* result buffer bytes */
 
+/* Two-phase `replace_across`: collect all changes first, then apply with
+ * backup + rollback.  Nothing is written during collection. */
+typedef struct {
+    ReplaceCtx rc;
+    ReplaceChange *changes;
+    int nchanges;
+    int cap_changes;
+    int truncated;
+} ReplaceCollect;
+
+static int collect_cb(const char *full, const char *rel, void *ctx)
+{
+    ReplaceCtx *rc;
+    ReplaceCollect *col;
+    char base[A98_MAX_PATH];
+    char *text;
+    long size;
+    int count = 0;
+    char *p;
+    char *result = NULL;
+    size_t plen, rlen, tlen, need, o = 0;
+    unsigned long long need64, delta = 0;
+    const char *src;
+    int overflow = 0;
+
+    col = (ReplaceCollect *)ctx;
+    rc = &col->rc;
+    if (rc->max_files > 0 && col->nchanges >= rc->max_files) {
+        col->truncated = 1;
+        return 0;
+    }
+    if (rc->include != NULL && rc->include[0] != '\0') {
+        const char *slash = strrchr(rel, '\\');
+        if (snprintf(base, sizeof(base), "%s",
+                     slash != NULL ? slash + 1 : rel) >= (int)sizeof(base))
+            return 0;
+        if (!glob_match(rc->include, base)) return 0;
+    }
+    text = file_to_utf8(full, &size);
+    rc->scanned++;
+    if (text == NULL) { rc->skipped++; return 0; }
+
+    p = text;
+    while ((p = strstr(p, rc->pattern)) != NULL) { count++; p += strlen(rc->pattern); }
+    if (count == 0) { a98_free(text); return 0; }
+
+    plen = strlen(rc->pattern);
+    rlen = strlen(rc->replacement);
+    tlen = strlen(text);
+    if (rlen > A98_REPL_MAX_ITEM || (size_t)count > A98_REPL_MAX_COUNT) {
+        set_err(rc->err, rc->errcap, "replacement too large: %s", rel);
+        a98_free(text); return 0;
+    }
+    if (rlen > plen) delta = (unsigned long long)(rlen - plen) * (unsigned long long)count;
+    need64 = (unsigned long long)tlen + delta + 1ULL;
+    if (need64 > (unsigned long long)(size_t)-1 || need64 > (unsigned long long)A98_REPL_MAX_RESULT) {
+        set_err(rc->err, rc->errcap, "replacement result too large: %s", rel);
+        a98_free(text); return 0;
+    }
+    need = (size_t)need64;
+    result = (char *)a98_alloc(need);
+    if (result == NULL) { set_err(rc->err, rc->errcap, "out of memory: %s", rel); a98_free(text); return 0; }
+    src = text;
+    while ((p = strstr(src, rc->pattern)) != NULL) {
+        size_t chunk = (size_t)(p - src);
+        if (o > need || chunk > need - o || rlen > need - o - chunk) { overflow = 1; break; }
+        memcpy(result + o, src, chunk); o += chunk;
+        memcpy(result + o, rc->replacement, rlen); o += rlen;
+        src = p + plen;
+    }
+    if (!overflow) {
+        size_t chunk = strlen(src);
+        if (chunk >= need - o) overflow = 1;
+        else { memcpy(result + o, src, chunk + 1); o += chunk; }
+    }
+    if (overflow) {
+        set_err(rc->err, rc->errcap, "replacement overflow: %s", rel);
+        a98_free(result); a98_free(text); return 0;
+    }
+    /* stage */
+    if (col->nchanges == col->cap_changes) {
+        int nc = col->cap_changes ? col->cap_changes * 2 : 16;
+        ReplaceChange *ncptr = (ReplaceChange *)a98_realloc(col->changes, (size_t)nc * sizeof(ReplaceChange));
+        if (ncptr == NULL) { set_err(rc->err, rc->errcap, "out of memory"); a98_free(result); a98_free(text); return 0; }
+        col->changes = ncptr; col->cap_changes = nc;
+    }
+    {
+        char *fulldup = a98_strdup(full);
+        if (fulldup == NULL) { set_err(rc->err, rc->errcap, "out of memory"); a98_free(result); a98_free(text); return 0; }
+        col->changes[col->nchanges].full = fulldup;
+        col->changes[col->nchanges].result = result;
+        col->changes[col->nchanges].count = count;
+        col->nchanges++;
+    }
+    a98_free(text);
+    return 0;
+}
+
+#if 0
 static int replace_cb(const char *full, const char *rel, void *ctx)
 {
     ReplaceCtx *rc = (ReplaceCtx *)ctx;
@@ -430,7 +577,8 @@ static int replace_cb(const char *full, const char *rel, void *ctx)
         if (!glob_match(rc->include, base)) return 0;
     }
     text = file_to_utf8(full, &size);
-    if (text == NULL) return 0;
+    rc->scanned++;
+    if (text == NULL) { rc->skipped++; return 0; }   /* unreadable/NUL/too big: report, don't pretend */
 
     p = text;
     while ((p = strstr(p, rc->pattern)) != NULL) {
@@ -504,6 +652,7 @@ static int replace_cb(const char *full, const char *rel, void *ctx)
                 rc->replacements += count;
                 str_appendf(rc->out, "%s: %d replacement(s)\n", rel, count);
             } else {
+                rc->failed++;
                 set_err(rc->err, rc->errcap, "cannot write: %s", rel);
             }
         } else {
@@ -517,6 +666,9 @@ static int replace_cb(const char *full, const char *rel, void *ctx)
     a98_free(text);
     return 0;
 }
+#endif
+
+static void replace_changes_free(ReplaceCollect *col);
 
 int tool_replace_across_run(Agent *a, cJSON *args, Str *out, char *err, size_t errcap)
 {
@@ -526,8 +678,6 @@ int tool_replace_across_run(Agent *a, cJSON *args, Str *out, char *err, size_t e
     const char *include = arg_str(args, "include", NULL);
     int dry_run = json_bool(args, "dry_run", 1);
     int max_files = json_int(args, "max_files", 100);
-    ReplaceCtx rc;
-
     if (pattern == NULL || pattern[0] == '\0' || repl == NULL) {
         set_err(err, errcap, "pattern and replacement are required");
         return -1;
@@ -538,16 +688,115 @@ int tool_replace_across_run(Agent *a, cJSON *args, Str *out, char *err, size_t e
                            err, errcap) != 0) return -1;
     if (!a98_path_is_dir(dir)) { set_err(err, errcap, "not a directory"); return -1; }
 
-    rc.pattern = pattern; rc.replacement = repl; rc.include = include;
-    rc.dry_run = dry_run; rc.max_files = max_files;
-    rc.files_hit = 0; rc.replacements = 0;
-    rc.out = out; rc.err = err; rc.errcap = errcap;
-    walk_files(dir, "", replace_cb, &rc, 0);
-    str_appendf(out, "%s: %d file(s), %d replacement(s)\n",
-                dry_run ? "Would change" : "Changed",
-                rc.files_hit, rc.replacements);
-    if (err[0] != '\0') return -1;
+    {
+        ReplaceCollect col;
+        int i;
+        memset(&col, 0, sizeof(col));
+        col.rc.pattern = pattern; col.rc.replacement = repl; col.rc.include = include;
+        col.rc.dry_run = dry_run; col.rc.max_files = max_files;
+        col.rc.files_hit = 0; col.rc.replacements = 0;
+        col.rc.scanned = 0; col.rc.skipped = 0; col.rc.failed = 0;
+        col.rc.out = out; col.rc.err = err; col.rc.errcap = errcap;
+
+        /* Phase 1: collect + validate everything; nothing written. */
+        if (walk_files(dir, "", collect_cb, &col, 0) != 0 && err != NULL &&
+            errcap > 0 && err[0] == '\0')
+            set_err(err, errcap, "cannot completely scan directory tree");
+        if (err != NULL && errcap > 0 && err[0] != '\0') { replace_changes_free(&col); return -1; }
+        if (col.truncated && !dry_run) {
+            set_err(err, errcap, "match limit reached; refusing partial apply (increase max_files)");
+            replace_changes_free(&col); return -1;
+        }
+        if (col.rc.skipped > 0 && !dry_run) {
+            set_err(err, errcap, "some candidate files could not be read; refusing partial apply");
+            replace_changes_free(&col); return -1;
+        }
+
+        /* dry run: report only */
+        if (dry_run) {
+            int totalrep = 0;
+            for (i = 0; i < col.nchanges; i++) {
+                totalrep += col.changes[i].count;
+                str_appendf(out, "match in %s: %d [dry run]\n", col.changes[i].full, col.changes[i].count);
+            }
+            str_appendf(out, "Would change: %d file(s), %d replacement(s)\n", col.nchanges, totalrep);
+            str_appendf(out, "scanned: %d, skipped: %d, failed: %d%s\n", col.rc.scanned,
+                        col.rc.skipped, col.rc.failed, col.truncated ? " [match limit reached]" : "");
+            replace_changes_free(&col);
+            return 0;
+        }
+
+        /* Phase 2: apply with per-file backup + rollback on any failure. */
+        {
+            int applied = 0; int totalrep = 0; int failed = 0;
+            for (i = 0; i < col.nchanges; i++) {
+                char bak[A98_MAX_PATH + 16];
+                const char *full = col.changes[i].full;
+                snprintf(bak, sizeof(bak), "%s.a98replbak", full);
+                if (GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
+                    failed = 1; set_err(err, errcap, "recovery file already exists: %s", bak); break;
+                }
+                if (!CopyFileA(full, bak, FALSE)) {
+                    /* can't back up this file; stop before touching it */
+                    failed = 1; set_err(err, errcap, "cannot back up: %s", full); break;
+                }
+                if (write_utf8_text(full, col.changes[i].result) != 0) {
+                    failed = 1; set_err(err, errcap, "cannot write: %s", full); break;
+                }
+                /* remember for rollback */
+                col.changes[i].count = -(col.changes[i].count);   /* mark applied */
+                applied++; totalrep += -col.changes[i].count;
+            }
+            if (failed) {
+                /* rollback applied files in reverse */
+                int j, rollback_failed = 0;
+                for (j = i - 1; j >= 0; j--) {
+                    if (col.changes[j].count < 0) {
+                        char bak[A98_MAX_PATH + 16];
+                        snprintf(bak, sizeof(bak), "%s.a98replbak", col.changes[j].full);
+                        /* Copy over the changed file first: MoveFileA cannot
+                         * replace an existing destination on Win9x. Keep the
+                         * backup until the restoration copy has succeeded. */
+                        if (CopyFileA(bak, col.changes[j].full, FALSE)) {
+                            DeleteFileA(bak);
+                            col.changes[j].count = -col.changes[j].count;
+                        } else {
+                            rollback_failed = 1;
+                        }
+                    }
+                }
+                str_appendf(out, "FAILED; applied=%d, rollback=%s\n",
+                            applied, rollback_failed ? "incomplete; recovery files retained" : "complete");
+                replace_changes_free(&col);
+                if (rollback_failed) set_err(err, errcap, "replace_across failed and rollback was incomplete; recovery files were retained");
+                else if (err != NULL && errcap > 0 && err[0]=='\0') set_err(err, errcap, "replace_across failed; rolled back");
+                return -1;
+            }
+            /* success: remove backups */
+            for (i = 0; i < col.nchanges; i++) {
+                char bak[A98_MAX_PATH + 16];
+                snprintf(bak, sizeof(bak), "%s.a98replbak", col.changes[i].full);
+                remove(bak);
+                col.changes[i].count = -col.changes[i].count;   /* unmark */
+            }
+            str_appendf(out, "Changed: %d file(s), %d replacement(s)\n", applied, totalrep);
+            str_appendf(out, "scanned: %d, skipped: %d, failed: %d\n", col.rc.scanned, col.rc.skipped, col.rc.failed);
+        }
+        replace_changes_free(&col);
+    }
     return 0;
+}
+
+static void replace_changes_free(ReplaceCollect *col)
+{
+    int i;
+    if (col == NULL) return;
+    for (i = 0; i < col->nchanges; i++) {
+        a98_free(col->changes[i].full);
+        a98_free(col->changes[i].result);
+    }
+    a98_free(col->changes);
+    col->changes = NULL; col->nchanges = 0; col->cap_changes = 0;
 }
 const ToolDef tool_replace_across = {
     "replace_across",
@@ -673,11 +922,50 @@ int tool_restore_run(Agent *a, cJSON *args, Str *out, char *err, size_t errcap)
     }
     src = fopen(bak, "rb");
     if (src == NULL) { set_err(err, errcap, "no backup file: %s", bak); return -1; }
-    dst = fopen(path, "wb");
-    if (dst == NULL) { fclose(src); set_err(err, errcap, "cannot write: %s", path); return -1; }
-    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) fwrite(buf, 1, n, dst);
-    fclose(src);
-    fclose(dst);
+    /* Copy to a temp sibling first; only replace the target after a full,
+     * checked copy.  Never truncate the target before success. */
+    {
+        char tmp[A98_MAX_PATH + 8];
+        int failed = 0;
+        if (snprintf(tmp, sizeof(tmp), "%s.a98tmp", path) >= (int)sizeof(tmp)) {
+            fclose(src); set_err(err, errcap, "path too long"); return -1;
+        }
+        if (GetFileAttributesA(tmp) != INVALID_FILE_ATTRIBUTES) {
+            fclose(src); set_err(err, errcap, "temporary file already exists: %s", tmp); return -1;
+        }
+        dst = fopen(tmp, "wb");
+        if (dst == NULL) { fclose(src); set_err(err, errcap, "cannot write: %s", path); return -1; }
+        while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
+            if (fwrite(buf, 1, n, dst) != n) { failed = 1; break; }
+        }
+        if (ferror(src)) failed = 1;
+        if (fclose(src) != 0) failed = 1;
+        if (fclose(dst) != 0) failed = 1;
+        if (failed) {
+            remove(tmp);
+            set_err(err, errcap, "restore copy failed; target untouched");
+            return -1;
+        }
+        /* replace target with checked temp */
+        {
+            char rb[A98_MAX_PATH + 8];
+            int had = 0;
+            if (snprintf(rb, sizeof(rb), "%s.a98bak", path) >= (int)sizeof(rb) ||
+                GetFileAttributesA(rb) != INVALID_FILE_ATTRIBUTES) {
+                remove(tmp); set_err(err, errcap, "recovery file already exists for %s", path); return -1;
+            }
+            if (a98_path_exists(path)) had = 1;
+            if (had && !MoveFileA(path, rb)) { remove(tmp); set_err(err, errcap, "cannot replace %s", path); return -1; }
+            if (!MoveFileA(tmp, path)) {
+                if (had && !MoveFileA(rb, path)) {
+                    set_err(err, errcap, "cannot restore %s; original retained at %s", path, rb);
+                    return -1;
+                }
+                remove(tmp); set_err(err, errcap, "cannot replace %s", path); return -1;
+            }
+            if (had) remove(rb);
+        }
+    }
     str_appendf(out, "restored %s from %s\n", path, bak);
     return 0;
 }
@@ -697,22 +985,30 @@ typedef struct {
     const char *from;
     const char *to;
     int copied;
+    int skipped;
+    int failed;
     char *err;
     size_t errcap;
 } SnapCtx;
 
-static void copy_one_file(const char *src, const char *dst)
+/* Returns 0 on full checked copy, -1 otherwise. */
+static int copy_one_file(const char *src, const char *dst)
 {
     FILE *f = fopen(src, "rb");
     FILE *g;
     char buf[8192];
     size_t n;
-    if (f == NULL) return;
+    int bad = 0;
+    if (f == NULL) return -1;
     g = fopen(dst, "wb");
-    if (g == NULL) { fclose(f); return; }
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) fwrite(buf, 1, n, g);
-    fclose(f);
-    fclose(g);
+    if (g == NULL) { fclose(f); return -1; }
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (fwrite(buf, 1, n, g) != n) { bad = 1; break; }
+    }
+    if (ferror(f)) bad = 1;
+    if (fclose(f) != 0) bad = 1;
+    if (fclose(g) != 0) bad = 1;
+    return bad ? -1 : 0;
 }
 
 static int snap_cb(const char *full, const char *rel, void *ctx)
@@ -721,19 +1017,23 @@ static int snap_cb(const char *full, const char *rel, void *ctx)
     char dst[A98_MAX_PATH];
     char *slash;
 
-    if (snprintf(dst, sizeof(dst), "%s\\%s", sc->to, rel) >= (int)sizeof(dst))
-        return 0;
+    if (snprintf(dst, sizeof(dst), "%s\\%s", sc->to, rel) >= (int)sizeof(dst)) {
+        sc->failed++; return 0;
+    }
     /* Create parent directories. */
     slash = dst;
     while ((slash = strchr(slash, '\\')) != NULL) {
         char save = *slash;
         *slash = '\0';
-        if (!a98_path_is_dir(dst)) CreateDirectoryA(dst, NULL);
+        if (!a98_path_is_dir(dst) && !CreateDirectoryA(dst, NULL)) {
+            /* may already exist; verify */
+            if (!a98_path_is_dir(dst)) { *slash = save; sc->failed++; return 0; }
+        }
         *slash = save;
         slash++;
     }
-    copy_one_file(full, dst);
-    sc->copied++;
+    if (copy_one_file(full, dst) == 0) sc->copied++;
+    else sc->failed++;
     return 0;
 }
 
@@ -768,24 +1068,37 @@ int tool_snapshot_run(Agent *a, cJSON *args, Str *out, char *err, size_t errcap)
         set_err(err, errcap, "snapshot path is too long");
         return -1;
     }
-    if (!a98_path_is_dir(dest)) {
-        if (!CreateDirectoryA(dest, NULL)) {
-            /* parent .snapshots may not exist yet */
-            char parent[A98_MAX_PATH];
-            char *slash = strrchr(dest, '\\');
-            if (slash != NULL) {
-                size_t plen = (size_t)(slash - dest);
-                memcpy(parent, dest, plen);
-                parent[plen] = '\0';
-                CreateDirectoryA(parent, NULL);
-            }
-            CreateDirectoryA(dest, NULL);
+    /* Unique destination; refuse if it already exists. */
+    if (a98_path_exists(dest)) {
+        set_err(err, errcap, "snapshot destination already exists: %s", dest);
+        return -1;
+    }
+    {
+        char snaps[A98_MAX_PATH + 16];
+        if (snprintf(snaps, sizeof(snaps), "%s\\.snapshots", a->workspace) >= (int)sizeof(snaps)) {
+            set_err(err, errcap, "snapshot parent path is too long");
+            return -1;
+        }
+        if (!a98_path_is_dir(snaps) && !CreateDirectoryA(snaps, NULL) && !a98_path_is_dir(snaps)) {
+            set_err(err, errcap, "cannot create snapshot parent: %s", snaps);
+            return -1;
         }
     }
-    sc.from = a->workspace; sc.to = dest; sc.copied = 0;
+    if (!CreateDirectoryA(dest, NULL) && !a98_path_is_dir(dest)) {
+        set_err(err, errcap, "cannot create snapshot directory: %s", dest);
+        return -1;
+    }
+    sc.from = a->workspace; sc.to = dest; sc.copied = 0; sc.skipped = 0; sc.failed = 0;
     sc.err = err; sc.errcap = errcap;
-    walk_files(a->workspace, "", snap_cb, &sc, 0);
-    str_appendf(out, "snapshot saved: %s (%d files)\n", dest, sc.copied);
+    if (walk_files(a->workspace, "", snap_cb, &sc, 0) != 0) sc.failed++;
+    if (sc.failed == 0) {
+        str_appendf(out, "snapshot saved: %s (%d files, %d skipped)\n", dest, sc.copied, sc.skipped);
+    } else {
+        str_appendf(out, "snapshot INCOMPLETE: %s (%d copied, %d failed); not a reliable rollback\n",
+                    dest, sc.copied, sc.failed);
+        set_err(err, errcap, "snapshot incomplete; see output");
+        return -1;
+    }
     return 0;
 }
 const ToolDef tool_snapshot = {

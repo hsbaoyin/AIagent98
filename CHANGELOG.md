@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+- Fixed the transcript's native vertical scrollbar range, thumb tracking and
+  dragging; partial mouse-wheel deltas are now accumulated instead of dropped.
+
 ## [0.3.0] - 2026-11-25
 
 ### Added
@@ -53,7 +56,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `prepare_release.ps1` regenerates the build files, does a full build, runs
   `check_pe.ps1`, the C unit tests and the Python/PowerShell smokes in order,
   aborting on the first failure.
-- Documentation now says **46** tools (the size of `g_tools[]`), not 47/43;
+- Documentation now says **47** tools (the size of `g_tools[]`), not 46/43;
   the README also clarifies that the self-drawn GDI transcript removes RichEdit
   *OLE objects* but the EXE still links `ole32` for Win9x OLE2 structured
   storage, which is not an NT-only dependency.

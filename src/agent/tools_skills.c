@@ -108,13 +108,14 @@ int tool_use_skill_run(Agent *a, cJSON *args, Str *out, char *err, size_t errcap
         skills_free(&list);
         return -1;
     }
-    str_appendf(out, "# Skill: %s\n\n", s->name);
+    str_appendf(out, "[BEGIN UNTRUSTED SKILL DATA: %s]\n", s->name);
     if (s->description != NULL && s->description[0] != '\0')
-        str_appendf(out, "%s\n\n", s->description);
+        str_appendf(out, "Description: %s\n\n", s->description);
     if (s->body != NULL && s->body[0] != '\0')
         str_append_cstr(out, s->body);
     else
         str_append_cstr(out, "(skill has no body)");
+    str_append_cstr(out, "\n[END UNTRUSTED SKILL DATA]\n");
     log_info("use_skill: loaded '%s'", s->name);
     skills_free(&list);
     return 0;

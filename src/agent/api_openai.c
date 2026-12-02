@@ -429,24 +429,23 @@ static cJSON *build_tools(const Config *cfg)
     return tools;
 }
 
-static void append_text_as_utf8(Str *out, const char *text)
+static int append_text_as_utf8(Str *out, const char *text)
 {
     char *utf8;
 
     if (text == NULL || text[0] == '\0') {
-        return;
+        return 0;
     }
     if (a98_utf8_valid(text, strlen(text))) {
-        str_append_cstr(out, text);
-        return;
+        return str_append_cstr(out, text) != 0 ? -1 : 0;
     }
     utf8 = a98_acp_to_utf8(text);
     if (utf8 != NULL) {
-        str_append_cstr(out, utf8);
+        int rc = str_append_cstr(out, utf8);
         a98_free(utf8);
-    } else {
-        str_append_cstr(out, text);
+        return rc != 0 ? -1 : 0;
     }
+    return str_append_cstr(out, text) != 0 ? -1 : 0;
 }
 
 static void format_windows_version(char *out, size_t cap)

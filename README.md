@@ -1,4 +1,4 @@
-﻿# AIagent98
+# AIagent98
 
 **English** | [简体中文](#简体中文)
 
@@ -32,7 +32,7 @@ local models included. No relay PC, no proxy, no patched system libraries.
 > **New in 0.3.0:** fewer API rounds through unchanged-read caching, plain-text
 > tool-call recovery and acceptance-check nudges; configurable tool profiles;
 > safer HTTP parsing and response handling; hardened Win9x path, UTF-8 and
-> logging code; plus a reproducible coding-task benchmark. The 46-tool GUI,
+> logging code; plus a reproducible coding-task benchmark. The 47-tool GUI,
 > emoji pack, conversation compaction and confirmation controls remain included.
 
 ### Why this exists
@@ -53,7 +53,7 @@ A chat client on a retro PC is a demo: you ask a question, it prints an answer,
 the answer is gone. The reason to put an agent on a 1998 machine is that the
 machine has files, and the model can reach them.
 
-- 46 local tools (`read_file`, `write_file`, `grep`, `glob`, `apply_patch`,
+- 47 local tools (`read_file`, `write_file`, `grep`, `glob`, `apply_patch`,
   `run_command`, ...) run on the 9x box itself, not on a server somewhere else
 - every path is resolved through `GetFullPathName` and checked against the
   workspace root, so `..` cannot walk out of the sandbox (`allow_outside=0`,
@@ -66,7 +66,7 @@ machine has files, and the model can reach them.
   so the files it produces open correctly in Win98 Notepad, `EDIT` and
   `COMMAND.COM`
 
-#### Tool set (46)
+#### Tool set (47)
 
 The full reference is in [`TOOLS.md`](TOOLS.md). Read/search tools
 (`list_dir`, `read_file`, `head`, `tail`, `file_info`, `search_files`, `grep`,
@@ -97,7 +97,7 @@ The console client adds `/tools`, `/stop`, `/export <file>` (CP_ACP + CRLF),
   `StgCreateDocfileOnILockBytes`) for the picture-RTF helper. OLE2 is a built-in
   Windows 9x system component (unlike `ntdll.dll` or `api-ms-win-*`), so
   linking `ole32.lib` is fully 9x-compatible and is not an NT-only dependency.
-- **46 tools (up from 31):** coding tools (`build`, `replace_across`, `outline`,
+- **47 tools (up from 31):** coding tools (`build`, `replace_across`, `outline`,
   `restore`, `snapshot`, `hexdump`), network tools (`http_request`,
   `http_download`, `dns_resolve`, `tcp_probe`, `web_search`, `gist_upload`), and
   skill tools (`list_skills`, `use_skill`, `save_skill`). `web_search` auto-falls
@@ -603,7 +603,7 @@ repository root; the expected last line is `all emoji tests passed`.
 #### Tool registry check
 
 `tests/smoke_tools.py` is a dependency-free structural check (Python 3) that all
-46 tools are registered in `src/agent/tools.c`, that the grep/glob/redaction
+47 tools are registered in `src/agent/tools.c`, that the grep/glob/redaction
 helpers are present, and that the file's braces balance. The safety-critical
 assertions (dangerous shell commands, sandbox escapes, confirmation) are
 *behavioural* tests in `tests/test_tools.c` and the GUI smoke scripts, not just
@@ -633,7 +633,7 @@ under `third_party/` keep their original licenses.
 ## 简体中文
 
 > **本版新特性**：对话区改为自绘，emoji 用 GDI 位图绘制，根治 Win9x 上
-> RichEdit OLE 插入图片导致的崩溃；工具从 31 个增至 46 个，新增编程与网络
+> RichEdit OLE 插入图片导致的崩溃；工具从 31 个增至 47 个，新增编程与网络
 > 工具（`web_search` 会在 Bing / 百度 / DuckDuckGo 之间自动回退，国内外都能
 > 用）；长对话自动摘要压缩；全部 24 项配置集中在三标签页设置对话框；可选
 > 的 `full_access` / `auto_confirm` 危险模式（默认关闭）。
@@ -653,7 +653,7 @@ AIagent98 把整件事放在 9x 机器上：DNS、TCP、带 ECDHE 和 AES-GCM �
 在复古机器上跑一个聊天客户端只是个演示：问一句，它打一段字，然后没了。
 在 1998 年的机器上跑 agent 的意义在于 —— 这台机器上有文件，而模型能碰到它们。
 
-- 46 个本地工具（`read_file`、`write_file`、`grep`、`glob`、`apply_patch`、
+- 47 个本地工具（`read_file`、`write_file`、`grep`、`glob`、`apply_patch`、
   `run_command` 等）都在 9x 本机执行，不是转发到某台服务器
 - **技能（过程记忆）**：可复用的流程以 `SKILL.md` 文件的形式插件化存放在
   `workspace\skills\`，增删不用重编译。模型用 `use_skill` 加载完整流程、用
@@ -666,7 +666,7 @@ AIagent98 把整件事放在 9x 机器上：DNS、TCP、带 ECDHE 和 AES-GCM �
 - `write_file` 会把 UTF-8 转成本地 ANSI 代码页、把 LF 转成 DOS CRLF，写出来
   的文件在 Win98 记事本、`EDIT` 和 `COMMAND.COM` 里都能正常打开
 
-#### 工具集（46 个）
+#### 工具集（47 个）
 
 完整说明见 [`TOOLS.md`](TOOLS.md)。只读/搜索类（`list_dir`、`read_file`、
 `head`、`tail`、`file_info`、`search_files`、`grep`、`glob`、`tree`、`wc`、
@@ -1123,7 +1123,7 @@ build\cmake\test_emoji.exe
 #### 工具注册检查
 
 `tests/smoke_tools.py` 是不依赖第三方库的静态检查（Python 3），确认
-`src/agent/tools.c` 里注册了全部 46 个工具、grep/glob/脱敏辅助函数存在、
+`src/agent/tools.c` 里注册了全部 47 个工具、grep/glob/脱敏辅助函数存在、
 且大括号配对。它只是结构检查；危险命令拦截、沙箱越界和确认回调这些
 安全断言是 `tests/test_tools.c` 与 GUI 冒烟脚本里的真实行为测试：
 

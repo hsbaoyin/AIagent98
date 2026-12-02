@@ -41,6 +41,11 @@ int str_reserve(Str *s, size_t extra)
     if (s == NULL) {
         return -1;
     }
+    /* Overflow-safe need: len + extra + 1 must not wrap on 32-bit size_t. */
+    if (extra == (size_t)-1 || s->len == (size_t)-1 ||
+        extra > (size_t)-1 - s->len - 1) {
+        return -1;
+    }
     need = s->len + extra + 1;
     if (need <= s->cap) {
         return 0;

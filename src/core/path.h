@@ -11,6 +11,9 @@ int a98_path_join(char *out, size_t cap, const char *a, const char *b);
 int a98_path_is_absolute(const char *p);
 int a98_path_exists(const char *p);
 int a98_path_is_dir(const char *p);
+/* 1 if `p` has FILE_ATTRIBUTE_REPARSE_POINT (NTFS junction/symlink); 0 otherwise.
+ * Always 0 on Win9x where reparse points do not exist. */
+int a98_path_is_reparse(const char *p);
 int a98_path_mkdir(const char *p);
 int a98_path_mkdirs(const char *p);
 const char *a98_path_basename(const char *p);

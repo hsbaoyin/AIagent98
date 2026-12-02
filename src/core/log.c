@@ -160,6 +160,17 @@ void log_write(int level, const char *fmt, ...)
         msg[m + 2] = '.';
         msg[m + 3] = '\0';
     }
+    /* log-injection hardening: no embedded CR/LF inside a log line */
+    {
+        char *w;
+        const char *r;
+        for (w = msg, r = msg; *r; r++) {
+            if (*r == '\r') continue;
+            if (*r == '\n') { *w++ = ' '; continue; }
+            *w++ = *r;
+        }
+        *w = '\0';
+    }
 
     now = time(NULL);
     tmv = localtime(&now);
