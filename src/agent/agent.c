@@ -117,8 +117,23 @@ void agent_init(Agent *a, Config *cfg)
     a->cfg = cfg;
     msglist_init(&a->messages);
     if (cfg != NULL) {
-        strncpy(a->workspace, cfg->workspace, sizeof(a->workspace) - 1);
-        a->workspace[sizeof(a->workspace) - 1] = '\0';
+        /* a->workspace is passed verbatim to Win32 ANSI APIs and sandbox
+         * prefix checks; convert UTF-8 (from INI/Settings) to CP_ACP, while
+         * leaving already-ACP paths (e.g. edited in Notepad) untouched. */
+        if (a98_utf8_valid(cfg->workspace, strlen(cfg->workspace))) {
+            char *acp = a98_utf8_to_acp(cfg->workspace);
+            if (acp != NULL) {
+                strncpy(a->workspace, acp, sizeof(a->workspace) - 1);
+                a->workspace[sizeof(a->workspace) - 1] = '\0';
+                a98_free(acp);
+            } else {
+                strncpy(a->workspace, cfg->workspace, sizeof(a->workspace) - 1);
+                a->workspace[sizeof(a->workspace) - 1] = '\0';
+            }
+        } else {
+            strncpy(a->workspace, cfg->workspace, sizeof(a->workspace) - 1);
+            a->workspace[sizeof(a->workspace) - 1] = '\0';
+        }
     }
     agent_ensure_dirs(a);
 }
@@ -387,6 +402,13 @@ static int maybe_compact(Agent *a, char *err, size_t errcap)
     keep = cfg->compact_keep;
     if (keep < 2) keep = 2;
     if (keep > 40) keep = 40;
+    /* Never split an assistant tool_calls turn from its tool results: if the
+     * kept tail would begin with MSG_TOOL, widen `keep` back to include the
+     * preceding MSG_ASSISTANT (or abort compaction if it spans everything). */
+    while (keep < a->messages.count &&
+           a->messages.items[a->messages.count - keep].role == MSG_TOOL) {
+        keep++;
+    }
     if (a->messages.count <= keep + 2) return 0;   /* nothing worth compacting */
 
     emit(a, AGENT_EV_INFO, "Compacting conversation (context limit)...");
@@ -414,6 +436,7 @@ static int maybe_compact(Agent *a, char *err, size_t errcap)
             const Message *m = &a->messages.items[i];
             if (m->content != NULL && m->content[0] != '\0') {
                 switch (m->role) {
+                case MSG_SYSTEM:    msglist_add(&prompt, MSG_USER, m->content); break;
                 case MSG_USER:      msglist_add(&prompt, MSG_USER, m->content); break;
                 case MSG_ASSISTANT: msglist_add(&prompt, MSG_ASSISTANT, m->content); break;
                 case MSG_TOOL: {
@@ -558,6 +581,13 @@ int agent_run(Agent *a, const char *user_text, char *err, size_t errcap)
         }
 
         calls_json = calls_to_json(&res);
+        if (res.call_count > 0 && calls_json == NULL) {
+            chat_result_free(&res);
+            str_free(&guard_sig);
+            str_free(&round_guard_sig);
+            set_err(err, errcap, "out of memory");
+            return -1;
+        }
         if (calls_json != NULL) {
             /* Log only the count, not raw arguments (they may carry secrets). */
             log_debug("tool calls: %d", res.call_count);
@@ -652,9 +682,15 @@ int agent_run(Agent *a, const char *user_text, char *err, size_t errcap)
                     set_err(err, errcap, "cancelled by user");
                     return -1;
                 }
-                summary = a98_strfmt("%s(%s)", name, args);
-                emit(a, AGENT_EV_TOOL_START, summary ? summary : name);
-                a98_free(summary);
+                {
+                    char *red_args = a98_strdup(args);
+                    if (red_args != NULL) tools_redact_secrets(red_args);
+                    summary = a98_strfmt("%s(%s)", name,
+                                         red_args != NULL ? red_args : args);
+                    a98_free(red_args);
+                    emit(a, AGENT_EV_TOOL_START, summary ? summary : name);
+                    a98_free(summary);
+                }
 
                 if (guard_tripped) {
                     /* The run is already stopping; still answer this call so
@@ -1017,7 +1053,7 @@ int agent_load_session(Agent *a, const char *path, char *err, size_t errcap)
         }
         if (role == NULL) {
             a98_free(content_fixed);
-            a98_free(tc_text);
+            cJSON_free(tc_text);
             continue;
         }
         if (strcmp(role, "user") == 0) {
@@ -1028,10 +1064,13 @@ int agent_load_session(Agent *a, const char *path, char *err, size_t errcap)
             msglist_add_tool(&a->messages, tc_id ? tc_id : "",
                              name ? name : "", content ? content : "");
         } else if (strcmp(role, "system") == 0) {
-            /* The system prompt lives in the config, not in history. */
+            /* Restores a compacted conversation summary saved as MSG_SYSTEM. */
+            if (content != NULL && content[0] != '\0') {
+                msglist_add(&a->messages, MSG_SYSTEM, content);
+            }
         }
         a98_free(content_fixed);
-        a98_free(tc_text);
+        cJSON_free(tc_text);
     }
     cJSON_Delete(root);
     tools_read_cache_clear();

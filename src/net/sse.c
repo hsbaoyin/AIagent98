@@ -69,9 +69,15 @@ static int process_line(SseParser *p, SseEventFn fn, void *ctx)
                 p->aborted = 1;
                 return -1;
             }
-            str_append_char(&p->data, '\n');
+            if (str_append_char(&p->data, '\n') != 0) {
+                p->aborted = 1;
+                return -1;
+            }
         } else if (strcmp(line, "event") == 0) {
-            str_set(&p->event, "");
+            if (str_set(&p->event, "") != 0) {
+                p->aborted = 1;
+                return -1;
+            }
             p->has_event = 1;
         }
         return 0;
@@ -87,10 +93,16 @@ static int process_line(SseParser *p, SseEventFn fn, void *ctx)
                 p->aborted = 1;
                 return -1;
             }
-            str_append_cstr(&p->data, value);
-            str_append_char(&p->data, '\n');
+            if (str_append_cstr(&p->data, value) != 0 ||
+                str_append_char(&p->data, '\n') != 0) {
+                p->aborted = 1;
+                return -1;
+            }
         } else if (strcmp(line, "event") == 0) {
-            str_set(&p->event, value);
+            if (str_set(&p->event, value) != 0) {
+                p->aborted = 1;
+                return -1;
+            }
             p->has_event = 1;
         } else if (strcmp(line, "id") == 0 || strcmp(line, "retry") == 0) {
             /* Not needed for chat streaming. */
@@ -119,11 +131,11 @@ int sse_feed(SseParser *p, const char *data, size_t len, SseEventFn fn, void *ct
                 return -1;
             }
         } else {
-            if (p->line.len >= SSE_MAX_LINE) {
+            if (p->line.len >= SSE_MAX_LINE ||
+                str_append_char(&p->line, c) != 0) {
                 p->aborted = 1;
                 return -1;
             }
-            str_append_char(&p->line, c);
         }
     }
     return 0;

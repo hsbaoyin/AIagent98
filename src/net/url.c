@@ -101,6 +101,13 @@ int url_parse(const char *url, Url *out, char *err, size_t errcap)
             port = port * 10 + digit;
             p++;
         }
+        /* Only a path/query/fragment (or the end) may follow the port; without
+         * this, "host:80evil/path" would be treated as a path "evil/path" and
+         * produce a request line without a leading slash. */
+        if (*p != '\0' && *p != '/' && *p != '?' && *p != '#') {
+            set_err(err, errcap, "invalid character after port");
+            return -1;
+        }
     } else if (*p == '/' || *p == '?' || *p == '#' || *p == '\0') {
         /* keep default port */
     } else {

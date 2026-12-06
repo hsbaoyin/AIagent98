@@ -371,41 +371,51 @@ static size_t tv_plain_text(TvDoc *d, char *out, size_t cap)
     return n;
 }
 
+/* True if line `idx` is a tool result whose preceding tool header is folded. */
+static int line_is_hidden(const TvDoc *d, int idx)
+{
+    int k;
+    if (d == NULL || idx < 0 || idx >= d->nlines) return 0;
+    if (d->lines[idx].role != A98TV_ROLE_RESULT) return 0;
+    for (k = idx - 1; k >= 0; k--) {
+        if (d->lines[k].role == A98TV_ROLE_TOOL) {
+            return d->lines[k].folded != 0;
+        }
+        if (d->lines[k].role != A98TV_ROLE_RESULT) {
+            break;
+        }
+    }
+    return 0;
+}
+
+/* Map a content-space y coordinate (scroll_y + client_y) to a visible line
+ * index, accounting for variable emoji heights and folded result lines. */
+static int tv_line_at_y(const TvDoc *d, int content_y)
+{
+    int i;
+    int y = 0;
+
+    if (d == NULL || d->nlines <= 0) return -1;
+    if (content_y < 0) return 0;
+    for (i = 0; i < d->nlines; i++) {
+        int h;
+        if (line_is_hidden(d, i)) continue;
+        h = d->lines[i].height > 0 ? d->lines[i].height : (d->line_h > 0 ? d->line_h : 16);
+        if (content_y < y + h) return i;
+        y += h;
+    }
+    return d->nlines - 1;
+}
+
 /* total pixel height of all (visible) lines */
 static int tv_content_height(TvDoc *d)
 {
     int i, h = 0;
     for (i = 0; i < d->nlines; i++) {
-        TvLine *ln = &d->lines[i];
-        if (ln->role == A98TV_ROLE_TOOL && ln->folded) {
-            h += ln->height;
-            continue;
-        }
-        if (ln->role == A98TV_ROLE_RESULT) {
-            /* find the last preceding tool header; if folded, skip */
-            int k;
-            for (k = i - 1; k >= 0; k--) {
-                if (d->lines[k].role == A98TV_ROLE_TOOL) {
-                    if (d->lines[k].folded) { h += 0; }
-                    break;
-                }
-                if (d->lines[k].role != A98TV_ROLE_RESULT) break;
-            }
-        }
-        h += ln->height;
+        if (line_is_hidden(d, i)) continue;
+        h += d->lines[i].height;
     }
     return h;
-}
-
-static int tv_line_y(TvDoc *d, int idx)
-{
-    int i, y = 0;
-    for (i = 0; i < idx && i < d->nlines; i++) {
-        TvLine *ln = &d->lines[i];
-        if (ln->role == A98TV_ROLE_TOOL && ln->folded) { y += ln->height; continue; }
-        y += ln->height;
-    }
-    return y;
 }
 
 static void tv_sync_scrollbar(TvDoc *d, int content, int view)
@@ -500,18 +510,6 @@ static COLORREF role_fg(int role) {
     default: return TV_AI_FG;
     }
 }
-static COLORREF role_bg(int role) {
-    switch (role) {
-    case A98TV_ROLE_YOU: return TV_YOU_BG;
-    case A98TV_ROLE_TOOL: return TV_TOOL_BG;
-    case A98TV_ROLE_RESULT: return TV_RESULT_BG;
-    default: return TV_AI_BG;
-    }
-}
-static COLORREF role_accent(int role) {
-    return role == A98TV_ROLE_YOU ? TV_ACCENT_YOU : TV_ACCENT_AI;
-}
-
 static int run_pixel_width(TvDoc *d, TvRun *r, HDC dc, HFONT font)
 {
     HFONT old;
@@ -524,27 +522,26 @@ static int run_pixel_width(TvDoc *d, TvRun *r, HDC dc, HFONT font)
     return sz.cx;
 }
 
-static void tv_paint(TvDoc *d)
+static void tv_paint(TvDoc *d, HDC dc)
 {
-    HDC dc, mem;
-    RECT rc, rcClient;
+    HDC mem;
+    RECT rcClient;
     HBITMAP mb, oldb;
     HFONT oldf;
     int i, j, y, x;
     int view_w, view_h;
 
-
-
-    dc = GetDC(d->hwnd);
-    if (dc == NULL) return;
+    if (d == NULL || dc == NULL) return;
     GetClientRect(d->hwnd, &rcClient);
     view_w = rcClient.right - rcClient.left;
     view_h = rcClient.bottom - rcClient.top;
 
-    if (view_w <= 0 || view_h <= 0) { ReleaseDC(d->hwnd, dc); return; }
+    if (view_w <= 0 || view_h <= 0) return;
 
     mem = CreateCompatibleDC(dc);
+    if (mem == NULL) return;
     mb = CreateCompatibleBitmap(dc, view_w, view_h);
+    if (mb == NULL) { DeleteDC(mem); return; }
     oldb = (HBITMAP)SelectObject(mem, mb);
 
     SetBkMode(mem, TRANSPARENT);
@@ -561,18 +558,8 @@ static void tv_paint(TvDoc *d)
     y = -d->scroll_y;
     for (i = 0; i < d->nlines; i++) {
         TvLine *ln = &d->lines[i];
-        int hidden = 0;
-        if (ln->role == A98TV_ROLE_TOOL && ln->folded) hidden = 0;
-        if (ln->role == A98TV_ROLE_RESULT) {
-            int k;
-            for (k = i - 1; k >= 0; k--) {
-                if (d->lines[k].role == A98TV_ROLE_TOOL) {
-                    if (d->lines[k].folded) hidden = 1;
-                    break;
-                }
-            }
-        }
-        if (y + ln->height > 0 && y < view_h && !hidden) {
+        if (line_is_hidden(d, i)) continue;
+        if (y + ln->height > 0 && y < view_h) {
             /* Plain-text transcript: no bubbles, no borders, no accent bar.
              * Every line starts at the left margin and keeps its semantic
              * colour.  Inline emoji are still drawn as GDI bitmaps. */
@@ -642,8 +629,6 @@ static void tv_paint(TvDoc *d)
     SelectObject(mem, oldb);
     DeleteObject(mb);
     DeleteDC(mem);
-    ReleaseDC(d->hwnd, dc);
-
 }
 
 /* ---- window procedure ---------------------------------------------- */
@@ -680,7 +665,7 @@ static LRESULT CALLBACK tv_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return (LRESULT)tv_plain_text(d, NULL, 0);
 
     case WM_GETTEXT:
-        if (d == NULL) return 0;
+        if (d == NULL || lp == 0 || wp == 0) return 0;
         tv_plain_text(d, (char *)lp, (size_t)wp);
         return lstrlenA((char *)lp);
 
@@ -882,27 +867,28 @@ static LRESULT CALLBACK tv_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_LBUTTONDOWN:
         if (d != NULL) {
-            int x = LOWORD(lp), y = HIWORD(lp);
+            int x = (int)(short)LOWORD(lp), y = (int)(short)HIWORD(lp);
+            int idx = tv_line_at_y(d, y + d->scroll_y);
             SetFocus(hwnd);
             d->selecting = 1;
-            d->sel_anchor_line = d->sel_end_line = (y + d->scroll_y) / d->line_h;
+            d->sel_anchor_line = d->sel_end_line = idx;
             d->sel_anchor_x = d->sel_end_x = x;
             /* fold toggle: click the leading +/- marker of a tool header */
-            {
-                int idx = (y + d->scroll_y) / d->line_h;
-                if (idx >= 0 && idx < d->nlines && d->lines[idx].role == A98TV_ROLE_TOOL
-                    && x <= TV_MARGIN + 2) {
-                    d->lines[idx].folded = !d->lines[idx].folded;
-                }
+            if (idx >= 0 && idx < d->nlines &&
+                d->lines[idx].role == A98TV_ROLE_TOOL &&
+                x <= TV_MARGIN + 6) {
+                d->lines[idx].folded = !d->lines[idx].folded;
+                tv_recalc(d);
+            } else {
+                InvalidateRect(hwnd, NULL, FALSE);
             }
-            InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
 
     case WM_MOUSEMOVE:
         if (d != NULL && d->selecting) {
-            int x = LOWORD(lp), y = HIWORD(lp);
-            d->sel_end_line = (y + d->scroll_y) / d->line_h;
+            int x = (int)(short)LOWORD(lp), y = (int)(short)HIWORD(lp);
+            d->sel_end_line = tv_line_at_y(d, y + d->scroll_y);
             d->sel_end_x = x;
             InvalidateRect(hwnd, NULL, FALSE);
         }
@@ -966,8 +952,8 @@ static LRESULT CALLBACK tv_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_PAINT:
         {
             PAINTSTRUCT ps;
-            BeginPaint(hwnd, &ps);
-            if (d != NULL) tv_paint(d);
+            HDC hdc = BeginPaint(hwnd, &ps);
+            if (d != NULL) tv_paint(d, hdc);
             EndPaint(hwnd, &ps);
         }
         return 0;
@@ -977,6 +963,8 @@ static LRESULT CALLBACK tv_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             doc_clear(d);
             cache_clear(d);
             if (d->bold_font != NULL) DeleteObject(d->bold_font);
+            TV_SET_PTR(hwnd, NULL);
+            free(d);
         }
         return 0;
     }
@@ -1019,7 +1007,7 @@ HWND a98tv_create(HINSTANCE hinst, HWND parent, int ctrl_id, HFONT font,
 
     hwnd = CreateWindowExA(WS_EX_CLIENTEDGE, A98TV_CLASSNAME, "",
                            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP,
-                           x, y, w, h, parent, (HMENU)ctrl_id, hinst, d);
+                           x, y, w, h, parent, (HMENU)(INT_PTR)ctrl_id, hinst, d);
     if (hwnd == NULL) { free(d); return NULL; }
     d->hwnd = hwnd;
     if (font != NULL) {

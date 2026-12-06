@@ -1,5 +1,49 @@
 # AIagent98 项目审计报告
 
+## 2026-12-07 修复后续与全量复核
+
+承接下一节：`1865749` 已合入大部分审计修复，工作区另有未提交改动。本轮逐项复核了这些改动，补齐了剩余问题并重新验证。
+
+### 本轮实际执行（全部 PASS）
+
+| 项目 | 结果 |
+|---|---|
+| MinGW/CMake 全量构建 | `a98`、`agent98`、`tlsprobe`、`test_tools`、`test_emoji` 全部构建成功 |
+| OpenWatcom 全量构建 | `build_ow.cmd`（CLI+GUI）与 `build_ow.cmd probe` 成功 |
+| Win9x PE 兼容 | `tools/check_pe.ps1` 对 `a98.exe`/`agent98.exe`/`tlsprobe.exe` 全部 PASS（base `0x400000`、subsystem `4.0`、stack `0x40000`） |
+| 工具单元测试 | `test_tools` → `all tool tests passed` |
+| Emoji 测试 | `test_emoji` → `all emoji tests passed` |
+| 工具注册结构 | `uv run python tests/smoke_tools.py` → `OK`（47/47） |
+| 重试 smoke | `tests\retry_smoke.ps1` → PASS（503 与断连均重试成功，退避有日志） |
+| 循环控制 smoke | `tests\loop_smoke.ps1` → PASS（40 轮、loop guard、`max_steps=3`） |
+| GUI smoke | `tests\gui_smoke.ps1` → PASS（流式渲染、工具调用、确认允许/拒绝、高风险默认 Deny、会话、Alt+Up/Down、新建/载入） |
+| 设置对话框 smoke | `tests\settings_smoke.ps1` → PASS |
+| 静态分析 | `cppcheck --enable=warning,performance,portability` 对本项目源码 0 条 |
+| 源码卫生 | `git diff --check` PASS |
+
+### 本轮修复
+
+- `src/net/sse.c`：`data`/`event`/行缓冲的 `str_append*`/`str_set` 返回值全部检查，OOM 时中止流而不是静默截断。
+- `src/net/url.c`：端口后只允许 `/`、`?`、`#` 或结尾；`host:80evil/path` 不再被当作无前导斜杠的路径。
+- `src/agent/tools_net.c`：
+  - `request_timeout=0`（无超时）时，`timeout_override`（如 web_search 的 15s 上限）现在仍然生效。
+  - `is_nonpublic_ipv4()` 补充 CGNAT `100.64/10`、`192.0.0.0/24`、`198.18/15` 与 TEST-NET 段，SSRF/元数据地址拦截更完整。
+- `src/agent/api_openai.c`：流式工具名/id 合并时，服务器重复发送「已累积值的前缀」不再被拼接成重复名字。
+- `src/agent/tools.c`、`src/agent/skills.c`、`src/gui/transcript_view.c`：清理未使用变量/函数（`-Wextra` 警告），`(HMENU)ctrl_id` 改为 `(HMENU)(INT_PTR)ctrl_id`（64 位宿主正确）。
+
+### 复核结论
+
+上一节的 P1/P2 项在当前工作树中均已落实或缓解：网络写文件确认与原子替换、递归 reparse 拒绝、`replace_across` 先扫描后应用并可回滚、`write_file_replace`/`append_file`/`restore`/`snapshot`/`skills_save` 的 I/O 检查、日志与确认框脱敏、read cache 失效、`saw_write` 复位、47 工具一致、`max_steps` 非法值、`CHARRANGE`、`grep context`、`str_reserve` 溢出等。`test_tools`/`test_emoji`/全部 smoke 测试与两套编译器构建均通过。
+
+### 仍然存在的边界（未声称已解决）
+
+- Win9x 无 no-follow 打开与跨文件原子事务：路径检查与实际打开之间的 TOCTOU、`.bak` 回滚在磁盘满/只读介质下的最坏情况仍受平台限制。
+- NTFS 硬链接与 ADS 不防护；junction/symlink 已拒绝，但硬链接无法可靠识别。
+- `run_command` 在用户批准后以当前进程权限执行，不是 OS 级沙箱；`full_access` 是显式高风险配置。
+- prompt injection 是架构属性：已有「不可信数据」标记与系统提示，但没有强制边界。
+- 未在真实 Win95/98/ME 上运行；PE 检查只验证可加载字段。未做 OOM/短写注入、fuzz、ASan/UBSan 或恶意服务器对抗测试。
+
+
 ## 当前工作树复核（2026-12-03）
 
 本节覆盖 `30179a7` 之后当前工作区中的未提交改动；较早章节记录的是 2026-11-28 基线，不能单独代表当前源码状态。

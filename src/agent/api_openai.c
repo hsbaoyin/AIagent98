@@ -10,6 +10,7 @@
 #include "../net/url.h"
 #include "../../third_party/cjson/cJSON.h"
 
+#include <ctype.h>
 #include <windows.h>
 
 static void set_err(char *err, size_t cap, const char *fmt, ...)
@@ -131,6 +132,11 @@ static int merge_stream_field(char **dst, const char *frag)
             a98_free(*dst);
             *dst = full;
         }
+        return 0;
+    }
+    /* Some servers also repeat a *shorter* prefix of what was already
+     * accumulated; keep the longer value instead of appending a duplicate. */
+    if (strncmp(frag, *dst, strlen(frag)) == 0) {
         return 0;
     }
     return append_dup(dst, frag);
@@ -351,35 +357,44 @@ static cJSON *message_to_json(const Message *m)
 {
     cJSON *obj = cJSON_CreateObject();
     cJSON *content_item;
+    int ok = 1;
 
     if (obj == NULL) {
         return NULL;
     }
-    cJSON_AddStringToObject(obj, "role", msg_role_name(m->role));
-    if (m->role == MSG_ASSISTANT) {
+    if (!cJSON_AddStringToObject(obj, "role", msg_role_name(m->role))) ok = 0;
+    if (ok && m->role == MSG_ASSISTANT) {
         if (m->content != NULL && m->content[0] != '\0') {
-            cJSON_AddStringToObject(obj, "content", m->content);
+            if (!cJSON_AddStringToObject(obj, "content", m->content)) ok = 0;
         } else {
-            cJSON_AddNullToObject(obj, "content");
+            if (!cJSON_AddNullToObject(obj, "content")) ok = 0;
         }
-        if (m->tool_calls_json != NULL && m->tool_calls_json[0] != '\0') {
+        if (ok && m->tool_calls_json != NULL && m->tool_calls_json[0] != '\0') {
             cJSON *calls = cJSON_Parse(m->tool_calls_json);
-            if (calls != NULL) {
-                cJSON_AddItemToObject(obj, "tool_calls", calls);
+            if (calls == NULL || !cJSON_AddItemToObject(obj, "tool_calls", calls)) {
+                cJSON_Delete(calls);
+                ok = 0;
             }
         }
-    } else if (m->role == MSG_TOOL) {
-        cJSON_AddStringToObject(obj, "tool_call_id",
-                                m->tool_call_id ? m->tool_call_id : "");
-        cJSON_AddStringToObject(obj, "content", m->content ? m->content : "");
-        if (m->name != NULL && m->name[0] != '\0') {
-            cJSON_AddStringToObject(obj, "name", m->name);
+    } else if (ok && m->role == MSG_TOOL) {
+        if (!cJSON_AddStringToObject(obj, "tool_call_id",
+                                     m->tool_call_id ? m->tool_call_id : "") ||
+            !cJSON_AddStringToObject(obj, "content", m->content ? m->content : "")) {
+            ok = 0;
         }
-    } else {
+        if (ok && m->name != NULL && m->name[0] != '\0') {
+            if (!cJSON_AddStringToObject(obj, "name", m->name)) ok = 0;
+        }
+    } else if (ok) {
         content_item = cJSON_CreateString(m->content ? m->content : "");
-        if (content_item != NULL) {
-            cJSON_AddItemToObject(obj, "content", content_item);
+        if (content_item == NULL || !cJSON_AddItemToObject(obj, "content", content_item)) {
+            cJSON_Delete(content_item);
+            ok = 0;
         }
+    }
+    if (!ok) {
+        cJSON_Delete(obj);
+        return NULL;
     }
     return obj;
 }
@@ -403,6 +418,7 @@ static cJSON *build_tools(const Config *cfg)
         cJSON *tool;
         cJSON *fn;
         cJSON *params;
+        int ok = 1;
 
         if (!tools_profile_allows(cfg ? cfg->tool_profile : NULL,
                                   defs[i].name)) {
@@ -413,18 +429,36 @@ static cJSON *build_tools(const Config *cfg)
         if (tool == NULL || fn == NULL) {
             cJSON_Delete(tool);
             cJSON_Delete(fn);
-            continue;
+            cJSON_Delete(tools);
+            return NULL;
         }
-        cJSON_AddStringToObject(tool, "type", "function");
-        cJSON_AddStringToObject(fn, "name", defs[i].name);
-        cJSON_AddStringToObject(fn, "description", defs[i].description);
-        params = cJSON_Parse(defs[i].params_json ? defs[i].params_json : "{}");
-        if (params == NULL) {
+        if (!cJSON_AddStringToObject(tool, "type", "function") ||
+            !cJSON_AddStringToObject(fn, "name", defs[i].name) ||
+            !cJSON_AddStringToObject(fn, "description", defs[i].description)) {
+            ok = 0;
+        }
+        params = ok ? cJSON_Parse(defs[i].params_json ? defs[i].params_json : "{}") : NULL;
+        if (ok && params == NULL) {
             params = cJSON_CreateObject();
         }
-        cJSON_AddItemToObject(fn, "parameters", params);
-        cJSON_AddItemToObject(tool, "function", fn);
-        cJSON_AddItemToArray(tools, tool);
+        if (!ok || params == NULL || !cJSON_AddItemToObject(fn, "parameters", params)) {
+            cJSON_Delete(params);
+            cJSON_Delete(fn);
+            cJSON_Delete(tool);
+            cJSON_Delete(tools);
+            return NULL;
+        }
+        if (!cJSON_AddItemToObject(tool, "function", fn)) {
+            cJSON_Delete(fn);
+            cJSON_Delete(tool);
+            cJSON_Delete(tools);
+            return NULL;
+        }
+        if (!cJSON_AddItemToArray(tools, tool)) {
+            cJSON_Delete(tool);
+            cJSON_Delete(tools);
+            return NULL;
+        }
     }
     return tools;
 }
@@ -565,14 +599,20 @@ static char *build_request_json(const Config *cfg, const char *system_prompt,
         set_err(err, errcap, "out of memory");
         return NULL;
     }
-    cJSON_AddStringToObject(root, "model", cfg->model);
-    cJSON_AddNumberToObject(root, "max_tokens", (double)cfg->max_tokens);
-    cJSON_AddNumberToObject(root, "temperature", cfg->temperature);
-    cJSON_AddBoolToObject(root, "stream", cfg->stream ? 1 : 0);
+    if (!cJSON_AddStringToObject(root, "model", cfg->model) ||
+        !cJSON_AddNumberToObject(root, "max_tokens", (double)cfg->max_tokens) ||
+        !cJSON_AddNumberToObject(root, "temperature", cfg->temperature) ||
+        !cJSON_AddBoolToObject(root, "stream", cfg->stream ? 1 : 0)) {
+        cJSON_Delete(root);
+        set_err(err, errcap, "out of memory");
+        return NULL;
+    }
     if (cfg->stream) {
         cJSON *opts = cJSON_AddObjectToObject(root, "stream_options");
-        if (opts != NULL) {
-            cJSON_AddBoolToObject(opts, "include_usage", 0);
+        if (opts == NULL || !cJSON_AddBoolToObject(opts, "include_usage", 0)) {
+            cJSON_Delete(root);
+            set_err(err, errcap, "out of memory");
+            return NULL;
         }
     }
 
@@ -608,15 +648,27 @@ static char *build_request_json(const Config *cfg, const char *system_prompt,
     }
     for (i = 0; i < messages->count; i++) {
         cJSON *obj = message_to_json(&messages->items[i]);
-        if (obj != NULL) {
-            cJSON_AddItemToArray(arr, obj);
+        if (obj == NULL || !cJSON_AddItemToArray(arr, obj)) {
+            cJSON_Delete(obj);
+            cJSON_Delete(root);
+            set_err(err, errcap, "out of memory");
+            return NULL;
         }
     }
 
     tools = build_tools(cfg);
     if (tools != NULL) {
-        cJSON_AddItemToObject(root, "tools", tools);
-        cJSON_AddStringToObject(root, "tool_choice", "auto");
+        if (!cJSON_AddItemToObject(root, "tools", tools)) {
+            cJSON_Delete(tools);
+            cJSON_Delete(root);
+            set_err(err, errcap, "out of memory");
+            return NULL;
+        }
+        if (!cJSON_AddStringToObject(root, "tool_choice", "auto")) {
+            cJSON_Delete(root);
+            set_err(err, errcap, "out of memory");
+            return NULL;
+        }
     }
 
     text = cJSON_PrintUnformatted(root);
@@ -1181,7 +1233,7 @@ static int salvage_from_json(const char *text, ChatResult *out)
         blob = salvage_balanced(p, open, close);
         if (blob == NULL) { p++; continue; }
         root = cJSON_Parse(blob);
-        cJSON_free(blob);
+        a98_free(blob);
         if (root != NULL) {
             if (cJSON_IsArray(root)) {
                 cJSON *item;
@@ -1315,6 +1367,15 @@ static int salvage_from_named(const char *text, ChatResult *out)
         while ((p = salvage_find_ci(p, defs[i].name)) != NULL) {
             const char *q = p + strlen(defs[i].name);
 
+            /* Require a word boundary before the tool name so e.g.
+             * "my_read_file: {...}" does not falsely match "read_file". */
+            if (p > text) {
+                unsigned char prev = (unsigned char)p[-1];
+                if (isalnum(prev) || prev == '_') {
+                    p++;
+                    continue;
+                }
+            }
             while (*q == ' ' || *q == '\t') q++;
             if (*q == ':' || *q == '(') {
                 q++;
@@ -1323,7 +1384,7 @@ static int salvage_from_named(const char *text, ChatResult *out)
                     char *blob = salvage_balanced(q, '{', '}');
                     if (blob != NULL) {
                         added += salvage_add_call(out, defs[i].name, blob);
-                        cJSON_free(blob);
+                        a98_free(blob);
                     }
                 }
             }

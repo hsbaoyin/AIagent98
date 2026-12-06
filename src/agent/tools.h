@@ -44,6 +44,10 @@ int tools_execute(struct Agent *agent, const char *name, const char *args_json,
 /* Human-readable confirm text. danger: 0=low, 1=medium, 2=high.
  * out receives a multi-line summary in UTF-8 (caller converts to ACP). */
 void tools_format_confirm(const char *name, const char *args_json,
-                         char *out, size_t outcap, int *danger);
+                          char *out, size_t outcap, int *danger);
+
+/* Redact common secret patterns (api_key/authorization/bearer/token/cookie/
+ * password/secret) in-place before logging or displaying tool arguments. */
+void tools_redact_secrets(char *buf);
 
 #endif /* A98_TOOLS_H */

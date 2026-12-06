@@ -726,11 +726,14 @@ oneshot_cleanup:
                 if (arg[0] == '\0') {
                     printf("workspace=%s\n", cfg.workspace);
                 } else {
+                    char *ws_acp = a98_utf8_to_acp(arg);
+                    const char *fs_ws = ws_acp != NULL ? ws_acp : arg;
                     strncpy(cfg.workspace, arg, sizeof(cfg.workspace) - 1);
                     cfg.workspace[sizeof(cfg.workspace) - 1] = '\0';
-                    ensure_workspace(cfg.workspace);
-                    strncpy(agent.workspace, cfg.workspace, sizeof(agent.workspace) - 1);
+                    ensure_workspace(fs_ws);
+                    strncpy(agent.workspace, fs_ws, sizeof(agent.workspace) - 1);
                     agent.workspace[sizeof(agent.workspace) - 1] = '\0';
+                    a98_free(ws_acp);
                     printf("[info] workspace set to %s\n", cfg.workspace);
                 }
             } else if (token_equals(cmd, toklen, "/model")) {
@@ -743,32 +746,38 @@ oneshot_cleanup:
                 }
             } else if (token_equals(cmd, toklen, "/save")) {
                 const char *sp;
+                char *sp_acp = NULL;
                 if (arg[0] == '\0') {
                     agent_last_session_path(sess_path, sizeof(sess_path));
                     sp = sess_path;
                 } else {
-                    sp = arg;
+                    sp_acp = a98_utf8_to_acp(arg);
+                    sp = sp_acp != NULL ? sp_acp : arg;
                 }
                 err[0] = '\0';
                 if (agent_save_session(&agent, sp, err, sizeof(err)) == 0) {
-                    printf("[info] Session saved: %s\n", sp);
+                    printf("[info] Session saved: %s\n", arg[0] ? arg : sp);
                 } else {
                     printf("[error] Save failed: %s\n", err[0] ? err : "unknown");
                 }
+                a98_free(sp_acp);
             } else if (token_equals(cmd, toklen, "/load")) {
                 const char *sp;
+                char *sp_acp = NULL;
                 if (arg[0] == '\0') {
                     agent_last_session_path(sess_path, sizeof(sess_path));
                     sp = sess_path;
                 } else {
-                    sp = arg;
+                    sp_acp = a98_utf8_to_acp(arg);
+                    sp = sp_acp != NULL ? sp_acp : arg;
                 }
                 err[0] = '\0';
                 if (agent_load_session(&agent, sp, err, sizeof(err)) == 0) {
-                    printf("[info] Session loaded: %s\n", sp);
+                    printf("[info] Session loaded: %s\n", arg[0] ? arg : sp);
                 } else {
                     printf("[error] Load failed: %s\n", err[0] ? err : "unknown");
                 }
+                a98_free(sp_acp);
             } else if (arg[0] == '\0' && token_equals(cmd, toklen, "/continue")) {
                 agent_last_session_path(sess_path, sizeof(sess_path));
                 err[0] = '\0';
@@ -794,7 +803,10 @@ oneshot_cleanup:
                 if (arg[0] == '\0') {
                     printf("usage: /export path.txt\n");
                 } else {
-                    ef = fopen(arg, "wb");
+                    char *arg_acp = a98_utf8_to_acp(arg);
+                    const char *ep = arg_acp != NULL ? arg_acp : arg;
+                    ef = fopen(ep, "wb");
+                    a98_free(arg_acp);
                     if (ef == NULL) {
                         printf("[error] cannot write %s\n", arg);
                     } else {
@@ -806,8 +818,11 @@ oneshot_cleanup:
                             }
                             fputs("\r\n", ef);
                         }
-                        fclose(ef);
-                        printf("[info] Exported to %s\n", arg);
+                        if (fclose(ef) != 0) {
+                            printf("[error] write/close failed for %s\n", arg);
+                        } else {
+                            printf("[info] Exported to %s\n", arg);
+                        }
                     }
                 }
             } else {

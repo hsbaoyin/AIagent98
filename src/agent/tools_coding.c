@@ -76,10 +76,14 @@ int tool_build_run(Agent *a, cJSON *args, Str *out, char *err, size_t errcap)
     if (timeout > 300) timeout = 300;
     call = cJSON_CreateObject();
     if (call == NULL) { set_err(err, errcap, "oom"); return -1; }
-    cJSON_AddStringToObject(call, "command", cmd);
-    if (cwd != NULL && cwd[0] != '\0')
-        cJSON_AddStringToObject(call, "cwd", cwd);
-    cJSON_AddNumberToObject(call, "timeout_sec", timeout);
+    if (!cJSON_AddStringToObject(call, "command", cmd) ||
+        (cwd != NULL && cwd[0] != '\0' &&
+         !cJSON_AddStringToObject(call, "cwd", cwd)) ||
+        !cJSON_AddNumberToObject(call, "timeout_sec", timeout)) {
+        cJSON_Delete(call);
+        set_err(err, errcap, "oom");
+        return -1;
+    }
     call_json = cJSON_PrintUnformatted(call);
     cJSON_Delete(call);
     if (call_json == NULL) { set_err(err, errcap, "oom"); return -1; }
@@ -729,9 +733,11 @@ int tool_replace_across_run(Agent *a, cJSON *args, Str *out, char *err, size_t e
         /* Phase 2: apply with per-file backup + rollback on any failure. */
         {
             int applied = 0; int totalrep = 0; int failed = 0;
+            int current_backed_up = 0;
             for (i = 0; i < col.nchanges; i++) {
                 char bak[A98_MAX_PATH + 16];
                 const char *full = col.changes[i].full;
+                current_backed_up = 0;
                 snprintf(bak, sizeof(bak), "%s.a98replbak", full);
                 if (GetFileAttributesA(bak) != INVALID_FILE_ATTRIBUTES) {
                     failed = 1; set_err(err, errcap, "recovery file already exists: %s", bak); break;
@@ -740,6 +746,7 @@ int tool_replace_across_run(Agent *a, cJSON *args, Str *out, char *err, size_t e
                     /* can't back up this file; stop before touching it */
                     failed = 1; set_err(err, errcap, "cannot back up: %s", full); break;
                 }
+                current_backed_up = 1;
                 if (write_utf8_text(full, col.changes[i].result) != 0) {
                     failed = 1; set_err(err, errcap, "cannot write: %s", full); break;
                 }
@@ -748,8 +755,17 @@ int tool_replace_across_run(Agent *a, cJSON *args, Str *out, char *err, size_t e
                 applied++; totalrep += -col.changes[i].count;
             }
             if (failed) {
-                /* rollback applied files in reverse */
+                /* rollback applied files in reverse, plus file `i` if backed up */
                 int j, rollback_failed = 0;
+                if (current_backed_up && i < col.nchanges) {
+                    char bak[A98_MAX_PATH + 16];
+                    snprintf(bak, sizeof(bak), "%s.a98replbak", col.changes[i].full);
+                    if (CopyFileA(bak, col.changes[i].full, FALSE)) {
+                        DeleteFileA(bak);
+                    } else {
+                        rollback_failed = 1;
+                    }
+                }
                 for (j = i - 1; j >= 0; j--) {
                     if (col.changes[j].count < 0) {
                         char bak[A98_MAX_PATH + 16];
@@ -1020,8 +1036,10 @@ static int snap_cb(const char *full, const char *rel, void *ctx)
     if (snprintf(dst, sizeof(dst), "%s\\%s", sc->to, rel) >= (int)sizeof(dst)) {
         sc->failed++; return 0;
     }
-    /* Create parent directories. */
-    slash = dst;
+    /* Create parent directories under sc->to (skip sc->to itself and any
+     * drive/UNC prefix). */
+    slash = dst + strlen(sc->to);
+    if (*slash == '\\' || *slash == '/') slash++;
     while ((slash = strchr(slash, '\\')) != NULL) {
         char save = *slash;
         *slash = '\0';

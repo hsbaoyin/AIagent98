@@ -1020,12 +1020,41 @@ static int tool_search_files(Agent *a, cJSON *args, Str *out, char *err, size_t 
     return 0;
 }
 
-/* Token separators for the dangerous-command filter.  Quotes are separators
- * too, so a quoted command (or path) still yields a clean command token. */
+/* Token separators for the dangerous-command filter.  Quotes and shell
+ * delimiters (comma, semicolon, pipes, redirections, parens) are separators
+ * too, so a chained or delimited command still yields clean tokens. */
 static int cmd_tok_sep(char c)
 {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
-           c == '"' || c == '\'';
+           c == '"' || c == '\'' || c == ',' || c == ';' ||
+           c == '&' || c == '|' || c == '<' || c == '>' ||
+           c == '(' || c == ')';
+}
+
+/* True if any '/' switch segment in `s` is /s or /f (handles /s, /f, /s/q,
+ * /q/s, /a:h/s, etc.). */
+static int switch_has_recursive(const char *s)
+{
+    const char *p = s;
+
+    while (p != NULL && *p != '\0') {
+        const char *seg;
+        const char *end;
+        if (*p != '/') {
+            p++;
+            continue;
+        }
+        seg = p + 1;
+        end = seg;
+        while (*end != '\0' && *end != '/') {
+            end++;
+        }
+        if ((size_t)(end - seg) == 1 && (seg[0] == 's' || seg[0] == 'f')) {
+            return 1;
+        }
+        p = end;
+    }
+    return 0;
 }
 
 /* Normalise one command-line token to a bare command name: keep the basename
@@ -1172,9 +1201,9 @@ static int tool_run_command(Agent *a, cJSON *args, Str *out, char *err, size_t e
                     blocked = 1;
                     break;
                 }
-                /* Inline recursive switch, e.g. "del/s", "rd/f/s". */
+                /* Inline recursive switch, e.g. "del/s", "rd/f/s", "del/q/s". */
                 if (name_in_list(stem, banned_switch) &&
-                    (slash[1] == 's' || slash[1] == 'f')) {
+                    switch_has_recursive(slash)) {
                     matched = toks[ti];
                     blocked = 1;
                     break;
@@ -1185,10 +1214,7 @@ static int tool_run_command(Agent *a, cJSON *args, Str *out, char *err, size_t e
             if (name_in_list(name, banned_switch)) {
                 for (tj = ti + 1; tj < ntoks; tj++) {
                     if (toks[tj][0] != '/') continue;
-                    if (a98_strcasecmp(toks[tj], "/s") == 0 ||
-                        a98_strcasecmp(toks[tj], "/f") == 0 ||
-                        a98_strcasecmp(toks[tj], "/f/s") == 0 ||
-                        a98_strcasecmp(toks[tj], "/s/f") == 0) {
+                    if (switch_has_recursive(toks[tj])) {
                         matched = toks[ti];
                         blocked = 1;
                         break;
@@ -1863,7 +1889,7 @@ static int tool_which(Agent *a, cJSON *args, Str *out, char *err, size_t errcap)
 {
     const char *name = arg_str(args, "name", NULL);
     char pathbuf[A98_MAX_PATH];
-    char *path_env; char *tok; char *save = NULL;
+    char *path_env; char *tok;
     char try_path[A98_MAX_PATH*2];
     A98_UNUSED(a);
     if (!name || !name[0]) { set_err(err, errcap, "name is required"); return -1; }
@@ -2306,7 +2332,7 @@ static int tool_apply_patch(Agent *a, cJSON *args, Str *out, char *err, size_t e
     const char *user = arg_str(args, "path", NULL);
     const char *patch = arg_str(args, "patch", NULL);
     char *data, *result = NULL, *local = NULL;
-    size_t len=0, rlen=0, rcap=0, written=0;
+    size_t len=0, rlen=0, written=0;
     int truncated=0, hunks=0, text_mode;
     const char *p;
     if (!user||!user[0]||!patch) { set_err(err,errcap,"path and patch required"); return -1; }
@@ -2316,7 +2342,7 @@ static int tool_apply_patch(Agent *a, cJSON *args, Str *out, char *err, size_t e
     if (truncated) { a98_free(data); set_err(err,errcap,"file too large"); return -1; }
     result = (char *)a98_alloc(len + strlen(patch) + 64);
     if (!result) { a98_free(data); set_err(err,errcap,"oom"); return -1; }
-    memcpy(result, data, len); rlen = len; rcap = len + strlen(patch) + 64; result[rlen]=0;
+    memcpy(result, data, len); rlen = len; result[rlen]=0;
     a98_free(data);
     p = patch;
     while (*p) {
@@ -2374,6 +2400,7 @@ static int tool_apply_patch(Agent *a, cJSON *args, Str *out, char *err, size_t e
          * do NOT overwrite it (don't destroy user backups). */
         {
             char bak[A98_MAX_PATH + 8];
+            int created_bak = 0;
             snprintf(bak, sizeof(bak), "%s.bak", path);
             if (GetFileAttributesA(bak) == INVALID_FILE_ATTRIBUTES) {
                 if (!CopyFileA(path, bak, FALSE)) {
@@ -2383,11 +2410,17 @@ static int tool_apply_patch(Agent *a, cJSON *args, Str *out, char *err, size_t e
                             bak, (unsigned long)e);
                     return -1;
                 }
+                created_bak = 1;
             }
-        }
-        if (write_file_replace(path, payload, payload_len, text_mode,
-                               &written, err, errcap) != 0) {
-            a98_free(local); a98_free(result); return -1;
+            if (write_file_replace(path, payload, payload_len, text_mode,
+                                   &written, err, errcap) != 0) {
+                /* Do not leave a newly created .bak if the patch was never
+                 * applied and the original file is still intact on disk. */
+                if (created_bak && a98_path_exists(path)) {
+                    remove(bak);
+                }
+                a98_free(local); a98_free(result); return -1;
+            }
         }
     }
     a98_free(local); a98_free(result);
@@ -2613,14 +2646,14 @@ const ToolDef *tools_find(const char *name)
 }
 
 
-/* Redact secrets before logging tool args or HTTP headers */
-static void redact_secrets(char *buf)
+/* Redact secrets before logging tool args, displaying events, or HTTP headers */
+void tools_redact_secrets(char *buf)
 {
     /* Case-insensitive key list; values are masked until a structural delimiter.
      * `Bearer `/`Basic ` scheme words after a key are skipped so the token
      * itself is masked.  Over-masking is acceptable in logs. */
     static const char *keys[] = {
-        "api_key", "apikey", "api-key", "api-key", "x-api-key",
+        "api_key", "apikey", "api-key", "x-api-key",
         "authorization", "proxy-authorization", "bearer", "basic",
         "password", "passwd", "secret", "secret_key", "secret-key",
         "token", "access_token", "refresh_token", "access_key", "private_key",
@@ -2671,6 +2704,11 @@ static void redact_secrets(char *buf)
             p = v;
         }
     }
+}
+
+static void redact_secrets(char *buf)
+{
+    tools_redact_secrets(buf);
 }
 
 
@@ -2810,6 +2848,7 @@ void tools_format_confirm(const char *name, const char *args_json,
         snprintf(line, sizeof(line), "Tool: %s", n);
     }
 
+    tools_redact_secrets(line);
     {
         const char *tag = d >= 2 ? "[HIGH RISK] " : (d == 1 ? "[WRITE] " : "");
         /* Redact secrets in the args shown to the user; never dump raw args. */

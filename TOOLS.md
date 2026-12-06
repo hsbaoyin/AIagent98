@@ -58,7 +58,7 @@
 ## Network tools (extended, all gated by `[net] allow=1`)
 | Tool | Confirm | Notes |
 |------|---------|-------|
-| http_request | GET/HEAD no, others yes | URL, `method`, `headers` (one `Name: value` per line), `body`, `out_file`, `max_bytes` |
+| http_request | GET/HEAD no (yes if `out_file` is set), others yes | URL, `method`, `headers` (one `Name: value` per line), `body`, `out_file`, `max_bytes` |
 | http_download | yes | GET a URL to a workspace file; `max_bytes`; 2xx; temp+rename; fails on truncation; never leaves partial |
 | dns_resolve | no | Resolve a hostname to IPs |
 | tcp_probe | no | Test `host:port` reachability (`timeout_sec`) |
@@ -133,8 +133,9 @@ recommended command. It is advertised in every profile except `docs`.
 - All paths stay under workspace (resolve_path) unless `full_access=1`.
 - Network tools are off unless `[net] allow=1`; optional `[net] allow_hosts` is a
   comma-separated host/suffix allow-list. Bodies are capped at `[net] max_bytes`
-  (default 256 KB). `http_request` GET/HEAD do not prompt; methods that send
-  data, `gist_upload` and applying `replace_across` do.
+  (default 256 KB). `http_request` GET/HEAD without `out_file` do not prompt;
+  methods that send data, any call with `out_file`, `http_download`,
+  `gist_upload` and applying `replace_across` do.
 - `snapshot` copies are stored under `.snapshots\` and are skipped by search tools.
 - Destructive tools require GUI/CLI confirmation.
 - Tool argument logs redact api_key / password / token / secret patterns.

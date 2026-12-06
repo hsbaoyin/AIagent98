@@ -106,11 +106,76 @@ static int net_gate(Agent *a, const char *host, char *err, size_t errcap)
     return 0;
 }
 
+/* Exact match against an entry in [net] allow_hosts (not a bare ".domain"
+ * suffix wildcard). Used to decide whether a local/private IP literal or
+ * host was explicitly allow-listed by the operator. */
+static int host_explicitly_allowed(const Config *cfg, const char *host)
+{
+    char list[512];
+    char *p;
+
+    if (cfg->net_allow_hosts[0] == '\0' || host == NULL || host[0] == '\0')
+        return 0;
+    strncpy(list, cfg->net_allow_hosts, sizeof(list) - 1);
+    list[sizeof(list) - 1] = '\0';
+    p = list;
+    while (*p != '\0') {
+        char *e = p;
+        char *end;
+        char *start;
+        int last;
+
+        while (*e != '\0' && *e != ',') e++;
+        last = (*e == '\0');
+        end = e;
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        *end = '\0';
+        start = p;
+        while (*start == ' ' || *start == '\t') start++;
+        if (*start != '\0' && start[0] != '.' &&
+            a98_strcasecmp(start, host) == 0) {
+            return 1;
+        }
+        if (last) break;
+        p = e + 1;
+    }
+    return 0;
+}
+
+/* True for non-public IPv4 addresses (loopback, 0.0.0.0/8, link-local /
+ * cloud metadata 169.254.0.0/16, RFC1918 private, CGNAT 100.64/10,
+ * benchmarking 198.18/15, documentation/test nets, multicast/reserved). */
+static int is_nonpublic_ipv4(unsigned long ipv4_net_order)
+{
+    unsigned long ip = ntohl(ipv4_net_order);
+    unsigned char a = (unsigned char)((ip >> 24) & 0xFF);
+    unsigned char b = (unsigned char)((ip >> 16) & 0xFF);
+    unsigned char c = (unsigned char)((ip >> 8) & 0xFF);
+
+    if (a == 0 || a == 10 || a == 127) return 1;
+    if (a == 100 && b >= 64 && b <= 127) return 1;   /* CGNAT */
+    if (a == 169 && b == 254) return 1;
+    if (a == 172 && b >= 16 && b <= 31) return 1;
+    if (a == 192 && b == 168) return 1;
+    if (a == 192 && b == 0 && c == 0) return 1;
+    if (a == 192 && b == 0 && c == 2) return 1;      /* TEST-NET-1 */
+    if (a == 198 && (b == 18 || b == 19)) return 1;  /* benchmarking */
+    if (a == 198 && b == 51 && c == 100) return 1;   /* TEST-NET-2 */
+    if (a == 203 && b == 0 && c == 113) return 1;    /* TEST-NET-3 */
+    if (a >= 224) return 1;
+    return 0;
+}
+
 /* net_gate() alone only sees the name the caller typed.  After resolution a
  * CNAME can lead to a completely different (and disallowed) canonical host,
- * so re-check the names actually returned by the resolver.  The queried name
- * has already passed net_gate(); checking the canonical name closes the gap
- * without rejecting the common case where the resolver echoes the input. */
+ * and DNS rebinding / malicious records can point to 127.0.0.1 or
+ * 169.254.169.254.  Re-check canonical name, aliases and resolved IPv4
+ * right inside net_open_ex() before connect(). */
+typedef struct {
+    Agent *a;
+    const char *query_host;
+} NetConnectGateCtx;
+
 static int gate_resolved_host(Agent *a, struct hostent *he,
                               char *err, size_t errcap)
 {
@@ -125,6 +190,39 @@ static int gate_resolved_host(Agent *a, struct hostent *he,
     }
     for (i = 0; he->h_aliases != NULL && he->h_aliases[i] != NULL; i++) {
         if (net_gate(a, he->h_aliases[i], err, errcap) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int net_connect_gate(void *vctx, const char *canon_name,
+                            char *const *aliases, unsigned long ipv4_net_order,
+                            char *err, size_t errcap)
+{
+    NetConnectGateCtx *g = (NetConnectGateCtx *)vctx;
+    int i;
+
+    if (g == NULL || g->a == NULL || g->a->cfg == NULL) {
+        set_err(err, errcap, "agent is not initialised");
+        return -1;
+    }
+    if (canon_name != NULL && canon_name[0] != '\0') {
+        if (net_gate(g->a, canon_name, err, errcap) != 0) return -1;
+    }
+    for (i = 0; aliases != NULL && aliases[i] != NULL; i++) {
+        if (net_gate(g->a, aliases[i], err, errcap) != 0) return -1;
+    }
+    if (!g->a->cfg->full_access && is_nonpublic_ipv4(ipv4_net_order)) {
+        struct in_addr ia;
+        const char *ip_str;
+        ia.s_addr = ipv4_net_order;
+        ip_str = inet_ntoa(ia);
+        if (!host_explicitly_allowed(g->a->cfg, g->query_host) &&
+            !(ip_str != NULL && host_explicitly_allowed(g->a->cfg, ip_str))) {
+            set_err(err, errcap,
+                    "refusing non-public IP %s for '%s' (add exact host/IP to [net] allow_hosts to permit)",
+                    ip_str ? ip_str : "?", g->query_host ? g->query_host : "");
             return -1;
         }
     }
@@ -161,28 +259,50 @@ static int fetch_sink(void *ctx, const char *data, size_t len)
     return 0;
 }
 
-/* Fetch a URL into `out`. On success returns 0 and fills resp/total/truncated. */
-static int net_fetch(Agent *a, const char *url, const char *method,
-                     const char *headers, const char *body, size_t body_len,
-                     Str *out, HttpResponse *resp, size_t *total,
-                     int *truncated, char *err, size_t errcap)
+/* Fetch a URL into `out`. `max_bytes_override` and `timeout_override` avoid
+ * mutating `a->cfg` in place; `max_bytes_override` is still bounded by
+ * `a->cfg->net_max_bytes` so a model call cannot raise the operator ceiling. */
+static int net_fetch_ex(Agent *a, const char *url, const char *method,
+                        const char *headers, const char *body, size_t body_len,
+                        int max_bytes_override, int timeout_override,
+                        Str *out, HttpResponse *resp, size_t *total,
+                        int *truncated, char *err, size_t errcap)
 {
     Url u;
     NetConn *conn;
+    NetConnectGateCtx gctx;
     FetchCtx fc;
+    int max_bytes;
+    int req_timeout;
     int rc;
 
     if (url_parse(url, &u, err, errcap) != 0) return -1;
     if (net_gate(a, u.host, err, errcap) != 0) return -1;
 
-    conn = net_open(&u, a->cfg->tls_verify,
-                    a->cfg->connect_timeout_sec,
-                    a->cfg->request_timeout_sec, err, errcap);
+    max_bytes = a->cfg->net_max_bytes;
+    if (max_bytes_override > 0) {
+        if (max_bytes_override < 1024) max_bytes_override = 1024;
+        if (max_bytes_override < max_bytes) max_bytes = max_bytes_override;
+    }
+    req_timeout = a->cfg->request_timeout_sec;
+    /* An override is a cap: honour it even when the configured timeout is 0
+     * ("no timeout"), otherwise a call asking for a short budget would wait
+     * forever on a hung server. */
+    if (timeout_override > 0 &&
+        (req_timeout <= 0 || timeout_override < req_timeout)) {
+        req_timeout = timeout_override;
+    }
+
+    gctx.a = a;
+    gctx.query_host = u.host;
+    conn = net_open_ex(&u, a->cfg->tls_verify,
+                       a->cfg->connect_timeout_sec,
+                       req_timeout, a->cancel,
+                       net_connect_gate, &gctx, err, errcap);
     if (conn == NULL) return -1;
-    net_set_cancel(conn, a->cancel);
 
     fc.body = out;
-    fc.max = (size_t)a->cfg->net_max_bytes;
+    fc.max = (size_t)max_bytes;
     fc.total = 0;
     fc.truncated = 0;
     fc.failed = 0;
@@ -198,6 +318,15 @@ static int net_fetch(Agent *a, const char *url, const char *method,
     if (total != NULL) *total = fc.total;
     if (truncated != NULL) *truncated = fc.truncated;
     return 0;
+}
+
+static int net_fetch(Agent *a, const char *url, const char *method,
+                     const char *headers, const char *body, size_t body_len,
+                     Str *out, HttpResponse *resp, size_t *total,
+                     int *truncated, char *err, size_t errcap)
+{
+    return net_fetch_ex(a, url, method, headers, body, body_len, 0, 0,
+                        out, resp, total, truncated, err, errcap);
 }
 
 /* ---- http_request ---------------------------------------------------- */
@@ -227,7 +356,6 @@ int tool_http_request_run(Agent *a, cJSON *args, Str *out, char *err, size_t err
     char path[A98_MAX_PATH];
     FILE *f;
     int save_raw = 0;
-    int old_max;
 
     if (url == NULL || url[0] == '\0') {
         set_err(err, errcap, "url is required");
@@ -241,18 +369,19 @@ int tool_http_request_run(Agent *a, cJSON *args, Str *out, char *err, size_t err
             const char *p = headers;
             while (*p != '\0') {
                 const char *e = p;
+                size_t l;
                 while (*e != '\0' && *e != '\n') e++;
-                str_append(&h, p, (size_t)(e - p));
-                str_append_cstr(&h, "\r\n");
+                l = (size_t)(e - p);
+                if (l > 0 && p[l - 1] == '\r') l--;
+                if (str_append(&h, p, l) != 0 ||
+                    str_append_cstr(&h, "\r\n") != 0) {
+                    str_free(&h);
+                    set_err(err, errcap, "oom");
+                    return -1;
+                }
                 p = (*e == '\n') ? e + 1 : e;
             }
         }
-        if (override > 0) {
-            if (override < 1024) override = 1024;
-            if (override > 8 * 1024 * 1024) override = 8 * 1024 * 1024;
-            old_max = a->cfg->net_max_bytes;
-            a->cfg->net_max_bytes = override;
-        } else old_max = 0;
 
         str_init(&raw);
         memset(&resp, 0, sizeof(resp));
@@ -262,15 +391,14 @@ int tool_http_request_run(Agent *a, cJSON *args, Str *out, char *err, size_t err
             for (i = 0; method[i] != '\0' && i < sizeof(m) - 1; i++)
                 m[i] = (char)toupper((unsigned char)method[i]);
             m[i] = '\0';
-            if (net_fetch(a, url, m, str_cstr(&h), body,
-                          body != NULL ? strlen(body) : 0,
-                          &raw, &resp, &total, &truncated, err, errcap) != 0) {
+            if (net_fetch_ex(a, url, m, str_cstr(&h), body,
+                             body != NULL ? strlen(body) : 0,
+                             override, 0,
+                             &raw, &resp, &total, &truncated, err, errcap) != 0) {
                 str_free(&h); str_free(&raw);
-                if (old_max) a->cfg->net_max_bytes = old_max;
                 return -1;
             }
         }
-        if (old_max) a->cfg->net_max_bytes = old_max;
         str_free(&h);
     }
 
@@ -395,7 +523,6 @@ int tool_http_download_run(Agent *a, cJSON *args, Str *out, char *err, size_t er
     Str raw;
     size_t total = 0;
     int truncated = 0;
-    int old_max;
     FILE *f;
 
     if (url == NULL || url[0] == '\0' || user == NULL || user[0] == '\0') {
@@ -404,22 +531,14 @@ int tool_http_download_run(Agent *a, cJSON *args, Str *out, char *err, size_t er
     }
     if (tools_resolve_path(a, user, path, sizeof(path), err, errcap) != 0)
         return -1;
-    if (override > 0) {
-        if (override < 1024) override = 1024;
-        if (override > 8 * 1024 * 1024) override = 8 * 1024 * 1024;
-        old_max = a->cfg->net_max_bytes;
-        a->cfg->net_max_bytes = override;
-    } else old_max = 0;
 
     str_init(&raw);
     memset(&resp, 0, sizeof(resp));
-    if (net_fetch(a, url, "GET", NULL, NULL, 0, &raw, &resp,
-                  &total, &truncated, err, errcap) != 0) {
+    if (net_fetch_ex(a, url, "GET", NULL, NULL, 0, override, 0,
+                     &raw, &resp, &total, &truncated, err, errcap) != 0) {
         str_free(&raw);
-        if (old_max) a->cfg->net_max_bytes = old_max;
         return -1;
     }
-    if (old_max) a->cfg->net_max_bytes = old_max;
     if (resp.status < 200 || resp.status >= 300) {
         str_free(&raw);
         set_err(err, errcap, "download failed: HTTP %d %s", resp.status, resp.reason);
@@ -546,11 +665,23 @@ int tool_tcp_probe_run(Agent *a, cJSON *args, Str *out, char *err, size_t errcap
     if (timeout > 60) timeout = 60;
 
     he = gethostbyname(host);
-    if (he == NULL || he->h_addr_list[0] == NULL) {
+    if (he == NULL || he->h_addrtype != AF_INET ||
+        he->h_addr_list == NULL || he->h_addr_list[0] == NULL ||
+        he->h_length != (int)sizeof(addr.sin_addr)) {
         set_err(err, errcap, "cannot resolve '%s'", host);
         return -1;
     }
-    if (gate_resolved_host(a, he, err, errcap) != 0) return -1;
+    {
+        NetConnectGateCtx gctx;
+        unsigned long ipv4;
+        gctx.a = a;
+        gctx.query_host = host;
+        memcpy(&ipv4, he->h_addr_list[0], sizeof(ipv4));
+        if (net_connect_gate(&gctx, he->h_name, he->h_aliases, ipv4,
+                             err, errcap) != 0) {
+            return -1;
+        }
+    }
     s = socket(AF_INET, SOCK_STREAM, 0);
     if (s == INVALID_SOCKET) {
         set_err(err, errcap, "socket failed (WSA %d)", WSAGetLastError());
@@ -796,6 +927,28 @@ static int parse_search_html(const char *html, Str *out, int max_results)
     return count;
 }
 
+/* Safely substitute the first literal "%s" in `tmpl` with `enc`.  Never pass
+ * an INI-supplied URL template as a printf format string (`%20` / `%n` UB). */
+static int format_search_url(const char *tmpl, const char *enc,
+                             char *out, size_t cap)
+{
+    const char *ph;
+    size_t pre, elen, post;
+
+    if (tmpl == NULL || enc == NULL || out == NULL || cap == 0) return -1;
+    ph = strstr(tmpl, "%s");
+    if (ph == NULL) return -1;
+    pre = (size_t)(ph - tmpl);
+    elen = strlen(enc);
+    post = strlen(ph + 2);
+    if (pre + elen + post + 1 > cap) return -1;
+    memcpy(out, tmpl, pre);
+    memcpy(out + pre, enc, elen);
+    memcpy(out + pre + elen, ph + 2, post);
+    out[pre + elen + post] = '\0';
+    return 0;
+}
+
 /* Fetch one engine and parse. Returns 0 on success with results, -1 on
  * transport/HTTP error, or -2 on success but no parseable results. */
 static int web_search_engine(Agent *a, const char *fmt, const char *enc,
@@ -806,26 +959,21 @@ static int web_search_engine(Agent *a, const char *fmt, const char *enc,
     HttpResponse resp;
     Str html;
     int count;
-    int old_timeout;
 
-    if (snprintf(url, sizeof(url), fmt, enc) >= (int)sizeof(url)) {
-        set_err(err, errcap, "search URL is too long");
+    if (format_search_url(fmt, enc, url, sizeof(url)) != 0) {
+        set_err(err, errcap, "invalid or too long search URL");
         return -1;
     }
-    /* Search pages are slow in some regions; keep it short so fallback can
-     * kick in quickly. Restore the configured timeout afterwards. */
-    old_timeout = a->cfg->request_timeout_sec;
-    if (old_timeout > 15) a->cfg->request_timeout_sec = 15;
 
     str_init(&html);
     memset(&resp, 0, sizeof(resp));
-    if (net_fetch(a, url, "GET", NULL, NULL, 0, &html, &resp,
-                  NULL, NULL, err, errcap) != 0) {
+    /* Search pages are slow in some regions; cap timeout to 15s without
+     * mutating a->cfg->request_timeout_sec. */
+    if (net_fetch_ex(a, url, "GET", NULL, NULL, 0, 0, 15,
+                     &html, &resp, NULL, NULL, err, errcap) != 0) {
         str_free(&html);
-        a->cfg->request_timeout_sec = old_timeout;
         return -1;
     }
-    a->cfg->request_timeout_sec = old_timeout;
     if (resp.status < 200 || resp.status >= 300) {
         str_free(&html);
         set_err(err, errcap, "search engine %s: HTTP %d",
@@ -978,14 +1126,25 @@ int tool_gist_upload_run(Agent *a, cJSON *args, Str *out, char *err, size_t errc
     files = cJSON_CreateObject();
     fileobj = cJSON_CreateObject();
     if (root == NULL || files == NULL || fileobj == NULL) {
+        cJSON_Delete(fileobj);
+        cJSON_Delete(files);
         set_err(err, errcap, "oom");
         goto done;
     }
-    cJSON_AddStringToObject(root, "description", desc);
-    cJSON_AddBoolToObject(root, "public", is_public ? 1 : 0);
-    cJSON_AddStringToObject(fileobj, "content", text);
-    cJSON_AddItemToObject(files, fname, fileobj);
-    cJSON_AddItemToObject(root, "files", files);
+    if (!cJSON_AddStringToObject(root, "description", desc) ||
+        !cJSON_AddBoolToObject(root, "public", is_public ? 1 : 0) ||
+        !cJSON_AddStringToObject(fileobj, "content", text) ||
+        !cJSON_AddItemToObject(files, fname, fileobj)) {
+        cJSON_Delete(fileobj);
+        cJSON_Delete(files);
+        set_err(err, errcap, "oom");
+        goto done;
+    }
+    if (!cJSON_AddItemToObject(root, "files", files)) {
+        cJSON_Delete(files);
+        set_err(err, errcap, "oom");
+        goto done;
+    }
     body = cJSON_PrintUnformatted(root);
     if (body == NULL) { set_err(err, errcap, "oom"); goto done; }
 

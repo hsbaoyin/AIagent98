@@ -121,7 +121,6 @@ static int parse_skill(const char *text, size_t len, const char *path,
                     const char *e = strchr(line, '\n');
                     size_t llen = e != NULL ? (size_t)(e - line) : strlen(line);
                     char kv[1024];
-                    size_t k;
                     if (llen >= sizeof(kv)) llen = sizeof(kv) - 1;
                     memcpy(kv, line, llen);
                     kv[llen] = '\0';

@@ -82,7 +82,8 @@ struct NetConn {
     int handshake_done;
     int verify;
     volatile int *cancel;
-    unsigned long deadline; /* GetTickCount deadline, 0 = none */
+    int has_deadline;
+    unsigned long deadline; /* GetTickCount deadline when has_deadline != 0 */
     char err[320];
     char peer[64];
     char version[16];
@@ -138,7 +139,7 @@ static void set_err(NetConn *c, const char *fmt, ...)
 
 static int deadline_expired(NetConn *c)
 {
-    if (c->deadline == 0) {
+    if (!c->has_deadline) {
         return 0;
     }
     return (long)(GetTickCount() - c->deadline) >= 0;
@@ -580,7 +581,9 @@ static int tls_start(NetConn *c, const Url *url, int verify)
     return 0;
 }
 
-static int tcp_connect(NetConn *c, const Url *url, int timeout_sec, char *err, size_t errcap)
+static int tcp_connect(NetConn *c, const Url *url, int timeout_sec,
+                       NetHostCheckFn check, void *check_ctx,
+                       char *err, size_t errcap)
 {
     struct hostent *he;
     struct sockaddr_in sa;
@@ -591,6 +594,8 @@ static int tcp_connect(NetConn *c, const Url *url, int timeout_sec, char *err, s
     int rc;
     int so_error = 0;
     int slen = sizeof(so_error);
+    const char *canon = url->host;
+    char *const *aliases = NULL;
 
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
@@ -601,12 +606,22 @@ static int tcp_connect(NetConn *c, const Url *url, int timeout_sec, char *err, s
         sa.sin_addr.s_addr = addr;
     } else {
         he = gethostbyname(url->host);
-        if (he == NULL || he->h_addrtype != AF_INET) {
+        if (he == NULL || he->h_addrtype != AF_INET ||
+            he->h_addr_list == NULL || he->h_addr_list[0] == NULL ||
+            he->h_length != (int)sizeof(sa.sin_addr)) {
             snprintf(err, errcap, "DNS lookup failed for %s (Winsock error %d)",
                      url->host, WSAGetLastError());
             return -1;
         }
+        canon = he->h_name != NULL ? he->h_name : url->host;
+        aliases = he->h_aliases;
         memcpy(&sa.sin_addr, he->h_addr_list[0], sizeof(sa.sin_addr));
+    }
+
+    if (check != NULL &&
+        check(check_ctx, canon, aliases, (unsigned long)sa.sin_addr.s_addr,
+              err, errcap) != 0) {
+        return -1;
     }
 
     c->sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -623,20 +638,41 @@ static int tcp_connect(NetConn *c, const Url *url, int timeout_sec, char *err, s
     rc = connect(c->sock, (struct sockaddr *)&sa, sizeof(sa));
     if (rc != 0) {
         int werr = WSAGetLastError();
+        unsigned long start;
+        unsigned long limit_ms;
         if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS) {
             snprintf(err, errcap, "connect to %s:%d failed (Winsock error %d)",
                      url->host, url->port, werr);
             return -1;
         }
-        FD_ZERO(&wset);
-        FD_SET(c->sock, &wset);
-        tv.tv_sec = timeout_sec > 0 ? timeout_sec : 30;
-        tv.tv_usec = 0;
-        rc = select((int)c->sock + 1, NULL, &wset, NULL, &tv);
-        if (rc <= 0) {
-            snprintf(err, errcap, "connect to %s:%d timed out",
-                     url->host, url->port);
-            return -1;
+        start = GetTickCount();
+        limit_ms = (unsigned long)(timeout_sec > 0 ? timeout_sec : 30) * 1000UL;
+        for (;;) {
+            if (c->cancel != NULL && *c->cancel) {
+                snprintf(err, errcap, "cancelled by user");
+                return -1;
+            }
+            if ((unsigned long)(GetTickCount() - start) >= limit_ms) {
+                snprintf(err, errcap, "connect to %s:%d timed out",
+                         url->host, url->port);
+                return -1;
+            }
+            FD_ZERO(&wset);
+            FD_SET(c->sock, &wset);
+            tv.tv_sec = 0;
+            tv.tv_usec = NET_SELECT_MS * 1000;
+            rc = select((int)c->sock + 1, NULL, &wset, NULL, &tv);
+            if (rc > 0) {
+                break;
+            }
+            if (rc < 0) {
+                if (WSAGetLastError() == WSAEINTR) {
+                    continue;
+                }
+                snprintf(err, errcap, "connect to %s:%d failed (Winsock error %d)",
+                         url->host, url->port, WSAGetLastError());
+                return -1;
+            }
         }
         if (getsockopt(c->sock, SOL_SOCKET, SO_ERROR, (char *)&so_error, &slen) != 0 ||
             so_error != 0) {
@@ -665,8 +701,10 @@ static int tcp_connect(NetConn *c, const Url *url, int timeout_sec, char *err, s
     return 0;
 }
 
-NetConn *net_open(const Url *url, int verify, int connect_timeout_sec,
-                  int request_timeout_sec, char *err, size_t errcap)
+NetConn *net_open_ex(const Url *url, int verify, int connect_timeout_sec,
+                     int request_timeout_sec, volatile int *cancel,
+                     NetHostCheckFn check, void *check_ctx,
+                     char *err, size_t errcap)
 {
     NetConn *c;
 
@@ -686,7 +724,9 @@ NetConn *net_open(const Url *url, int verify, int connect_timeout_sec,
         }
         return NULL;
     }
-    if (tcp_connect(c, url, connect_timeout_sec, err, errcap) != 0) {
+    c->cancel = cancel;
+    if (tcp_connect(c, url, connect_timeout_sec, check, check_ctx,
+                    err, errcap) != 0) {
         if (c->sock != INVALID_SOCKET) {
             closesocket(c->sock);
         }
@@ -704,11 +744,19 @@ NetConn *net_open(const Url *url, int verify, int connect_timeout_sec,
         }
     }
     if (request_timeout_sec > 0) {
+        c->has_deadline = 1;
         c->deadline = GetTickCount() + (unsigned long)request_timeout_sec * 1000UL;
     }
     log_debug("connected to %s:%d%s%s%s", url->host, url->port,
               url->tls ? " via TLS" : "", c->peer[0] ? " peer " : "", c->peer);
     return c;
+}
+
+NetConn *net_open(const Url *url, int verify, int connect_timeout_sec,
+                  int request_timeout_sec, char *err, size_t errcap)
+{
+    return net_open_ex(url, verify, connect_timeout_sec, request_timeout_sec,
+                       NULL, NULL, NULL, err, errcap);
 }
 
 void net_set_cancel(NetConn *conn, volatile int *flag)
@@ -721,6 +769,7 @@ void net_set_cancel(NetConn *conn, volatile int *flag)
 void net_set_deadline(NetConn *conn, unsigned long timeout_sec)
 {
     if (conn != NULL) {
+        conn->has_deadline = (timeout_sec != 0);
         conn->deadline = timeout_sec ? GetTickCount() + timeout_sec * 1000UL : 0;
     }
 }

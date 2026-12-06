@@ -1030,9 +1030,14 @@ static void render_tool_calls(App *app, const char *json)
                 args = a->valuestring;
             }
         }
-        str_init(&s);
-        str_appendf(&s, "%s(%s)", name != NULL ? name : "tool",
-                    args != NULL ? args : "{}");
+        {
+            char *red_args = args != NULL ? a98_strdup(args) : NULL;
+            if (red_args != NULL) tools_redact_secrets(red_args);
+            str_init(&s);
+            str_appendf(&s, "%s(%s)", name != NULL ? name : "tool",
+                        red_args != NULL ? red_args : "{}");
+            a98_free(red_args);
+        }
         transcript_line_colored(app, "[tool] ", COL_TOOL, 0,
                                 str_cstr(&s), COL_TOOL, 0);
         str_free(&s);
@@ -2029,6 +2034,27 @@ static void do_session_rename(App *app)
                     MB_OK | MB_ICONWARNING);
         return;
     }
+    /* Reject DOS reserved device stems (CON, NUL, COM1, ...) on Win9x. */
+    {
+        char stem[80];
+        size_t slen;
+        copy_str(stem, sizeof(stem), newname);
+        slen = strlen(stem);
+        if (slen >= 5 && a98_strcasecmp(stem + slen - 5, ".json") == 0) {
+            stem[slen - 5] = '\0';
+        }
+        if (a98_strcasecmp(stem, "CON") == 0 || a98_strcasecmp(stem, "PRN") == 0 ||
+            a98_strcasecmp(stem, "AUX") == 0 || a98_strcasecmp(stem, "NUL") == 0 ||
+            a98_strcasecmp(stem, "COM1") == 0 || a98_strcasecmp(stem, "COM2") == 0 ||
+            a98_strcasecmp(stem, "COM3") == 0 || a98_strcasecmp(stem, "COM4") == 0 ||
+            a98_strcasecmp(stem, "LPT1") == 0 || a98_strcasecmp(stem, "LPT2") == 0 ||
+            a98_strcasecmp(stem, "LPT3") == 0) {
+            msgbox_utf8(app->hwnd,
+                        "That name is a reserved Windows device name.",
+                        MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
     if (strlen(newname) < 5 ||
         a98_strcasecmp(newname + strlen(newname) - 5, ".json") != 0) {
         size_t n = strlen(newname);
@@ -2970,12 +2996,14 @@ static void tools_show_skill(HWND dlg, App *app, const char *name)
     if (s != NULL) {
         Str out;
         char *acp;
+        char *path_u8 = path_to_utf8(s->path);
         str_init(&out);
         str_appendf(&out, "Skill: %s\r\nDescription: %s\r\nFile: %s\r\n\r\n%s",
                     s->name,
                     (s->description && s->description[0]) ? s->description : "",
-                    s->path,
+                    path_u8 != NULL ? path_u8 : s->path,
                     (s->body && s->body[0]) ? s->body : "(empty)");
+        a98_free(path_u8);
         acp = a98_utf8_to_acp(str_cstr(&out));
         SetDlgItemTextA(dlg, IDC_TOOLS_DETAIL, acp ? acp : str_cstr(&out));
         a98_free(acp);
@@ -3034,34 +3062,47 @@ static INT_PTR CALLBACK skill_edit_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp
     }
     case WM_COMMAND:
         if (LOWORD(wp) == IDOK) {
-            char name[64], desc[512], content[16384];
-            GetDlgItemTextA(dlg, IDC_SKILL_NAME, name, sizeof(name));
-            GetDlgItemTextA(dlg, IDC_SKILL_DESC, desc, sizeof(desc));
-            GetDlgItemTextA(dlg, IDC_SKILL_CONTENT, content, sizeof(content));
+            char *name;
+            char *desc;
+            char *content;
+            char err[256];
+            if (g_dlg_app == NULL) {
+                EndDialog(dlg, IDCANCEL);
+                return TRUE;
+            }
+            name = dlg_text_utf8(dlg, IDC_SKILL_NAME);
+            desc = dlg_text_utf8(dlg, IDC_SKILL_DESC);
+            content = dlg_text_utf8(dlg, IDC_SKILL_CONTENT);
+            if (name == NULL || desc == NULL || content == NULL) {
+                a98_free(name); a98_free(desc); a98_free(content);
+                msgbox_utf8(dlg, "Out of memory.", MB_OK | MB_ICONERROR);
+                return TRUE;
+            }
             if (!skills_valid_name(name)) {
+                a98_free(name); a98_free(desc); a98_free(content);
                 msgbox_utf8(dlg, "Skill name may only contain letters, digits, - and _.",
                             MB_OK | MB_ICONWARNING);
                 return TRUE;
             }
             if (content[0] == '\0') {
+                a98_free(name); a98_free(desc); a98_free(content);
                 msgbox_utf8(dlg, "Skill instructions cannot be empty.",
                             MB_OK | MB_ICONWARNING);
                 return TRUE;
             }
-            /* If editing and the name changed, remove the old file first. */
+            /* Save the new/renamed skill BEFORE deleting the old file so a
+             * failed save never loses the original skill. */
+            if (skills_save(g_dlg_app->agent.workspace, name, desc, content,
+                            err, sizeof(err)) != 0) {
+                a98_free(name); a98_free(desc); a98_free(content);
+                msgbox_utf8(dlg, err, MB_OK | MB_ICONERROR);
+                return TRUE;
+            }
             if (ctx != NULL && !ctx->is_new && ctx->name[0] != '\0' &&
-                strcmp(ctx->name, name) != 0 && g_dlg_app != NULL) {
-                char err[256];
+                strcmp(ctx->name, name) != 0) {
                 skills_delete(g_dlg_app->agent.workspace, ctx->name, err, sizeof(err));
             }
-            {
-                char err[256];
-                if (skills_save(g_dlg_app->agent.workspace, name, desc, content,
-                                err, sizeof(err)) != 0) {
-                    msgbox_utf8(dlg, err, MB_OK | MB_ICONERROR);
-                    return TRUE;
-                }
-            }
+            a98_free(name); a98_free(desc); a98_free(content);
             EndDialog(dlg, IDOK);
             return TRUE;
         }
@@ -3562,21 +3603,7 @@ static void load_window_placement(App *app, int *x, int *y, int *w, int *h,
     }
 }
 
-static int load_rich_edit(App *app)
-{
-    app->rich_dll = LoadLibraryA("riched20.dll");
-    if (app->rich_dll != NULL) {
-        app->rich = 2;
-        return 2;
-    }
-    app->rich_dll = LoadLibraryA("riched32.dll");
-    if (app->rich_dll != NULL) {
-        app->rich = 1;
-        return 1;
-    }
-    app->rich = 0;
-    return 0;
-}
+/* The transcript is now a self-drawn control (transcript_view.c). */
 
 static void create_controls(App *app, HWND hwnd)
 {
@@ -4263,8 +4290,9 @@ int WINAPI WinMain(HINSTANCE hinst, HINSTANCE prev, LPSTR cmdline, int show)
     app->agent.confirm_ctx = app;
     app->agent.cancel = &app->cancel;
 
-    rich = load_rich_edit(app);
-    log_info("RichEdit mode: %d", rich);
+    /* The transcript is now a self-drawn GDI control; no RichEdit DLL needed. */
+    rich = 2;
+    log_info("Transcript mode: self-drawn (%d)", rich);
     app->font = make_ui_font();
     app->mono_font = make_mono_font(app);
     app->accel = LoadAcceleratorsA(hinst, MAKEINTRESOURCEA(IDR_ACCEL));
