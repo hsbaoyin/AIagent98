@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIagent98 - an AI agent for Windows 98</title>
+<meta name="description" content="AIagent98 is a native Windows 95/98/ME AI agent written in C: 47 local tools, BearSSL TLS 1.2, GUI and CLI, no relay PC or proxy.">
+<style>
+  :root {
+    --bg: #f6f5f1;
+    --panel: #ffffff;
+    --ink: #16181d;
+    --muted: #5b6270;
+    --line: #d9d6cd;
+    --accent: #0b5cad;
+    --accent-2: #b3400c;
+    --code-bg: #10131a;
+    --code-ink: #e7e9ee;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101216;
+      --panel: #171a20;
+      --ink: #eceef2;
+      --muted: #a2a9b6;
+      --line: #2a2f39;
+      --accent: #6fb1ff;
+      --accent-2: #ff9a66;
+      --code-bg: #0a0c10;
+      --code-ink: #e7e9ee;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.65 "Segoe UI", Tahoma, "Microsoft YaHei", system-ui, sans-serif;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 0 24px; }
+  header {
+    border-bottom: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .hero { padding: 64px 0 48px; }
+  .badge {
+    display: inline-block;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px 12px;
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 18px;
+  }
+  h1 { font-size: clamp(34px, 6vw, 54px); line-height: 1.1; margin: 0 0 14px; letter-spacing: -0.02em; }
+  h1 .sub { color: var(--accent-2); }
+  .tagline { font-size: clamp(17px, 2.4vw, 21px); color: var(--muted); max-width: 720px; margin: 0 0 26px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn {
+    display: inline-block;
+    padding: 10px 18px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .btn:hover { text-decoration: none; border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  @media (prefers-color-scheme: dark) { .btn.primary { color: #0a0c10; } }
+  main { padding: 48px 0 24px; }
+  section { margin-bottom: 48px; }
+  h2 { font-size: 24px; margin: 0 0 16px; letter-spacing: -0.01em; }
+  h2 .zh { font-size: 15px; color: var(--muted); font-weight: 400; margin-left: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px 18px 16px;
+  }
+  .card h3 { margin: 0 0 6px; font-size: 16px; }
+  .card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+  pre {
+    background: var(--code-bg);
+    color: var(--code-ink);
+    padding: 16px 18px;
+    border-radius: 10px;
+    overflow-x: auto;
+    font: 14px/1.6 Consolas, "Courier New", monospace;
+  }
+  code { font-family: Consolas, "Courier New", monospace; }
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+  .dl td:first-child { font-weight: 600; white-space: nowrap; }
+  .muted { color: var(--muted); }
+  ul.links { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  ul.links a { display: block; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  ul.links a:hover { border-color: var(--accent); text-decoration: none; }
+  footer { border-top: 1px solid var(--line); padding: 24px 0 40px; color: var(--muted); font-size: 14px; }
+  .note { border-left: 3px solid var(--accent-2); padding: 2px 0 2px 14px; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap hero">
+    <div class="badge">Windows 95 / 98 / ME &middot; 32-bit &middot; C99</div>
+    <h1>AIagent<span class="sub">98</span></h1>
+    <p class="tagline">
+      A native AI agent for classic Windows. It talks to any OpenAI-compatible API
+      (ChatGPT, Ollama, local runtimes), works in your files with 47 local tools,
+      and speaks TLS 1.2 through its own bundled BearSSL &mdash; no relay PC, no proxy.
+    </p>
+    <p class="tagline" style="font-size:16px">
+      一个原生运行在 Windows 95/98/ME 上的 AI 代理：47 个本地工具、自带 TLS 1.2、GUI + CLI，
+      不需要中继机或代理。
+    </p>
+    <div class="actions">
+      <a class="btn primary" href="https://github.com/hsbaoyin/AIagent98">View on GitHub</a>
+      <a class="btn" href="#download">Download</a>
+      <a class="btn" href="#quickstart">Quick start</a>
+      <a class="btn" href="https://github.com/hsbaoyin/AIagent98/blob/main/README.md">README</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+
+  <section>
+    <h2>What it is <span class="zh">它是什么</span></h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Native Win9x GUI + CLI</h3>
+        <p>Self-drawn transcript control, emoji bitmap rendering, ANSI dialogs and a 16-bit COMMAND.COM shell path &mdash; built with OpenWatcom.</p>
+      </div>
+      <div class="card">
+        <h3>Real local tools</h3>
+        <p>Read, write, edit, patch, search, glob, replace across files, snapshots, skills, build and HTTP &mdash; all sandboxed to the workspace unless you opt out.</p>
+      </div>
+      <div class="card">
+        <h3>Own TLS stack</h3>
+        <p>BearSSL 1.2 with pinned trust anchors and hostname verification, so HTTPS works on a machine that never heard of Schannel TLS 1.2.</p>
+      </div>
+      <div class="card">
+        <h3>Any OpenAI-compatible API</h3>
+        <p>Point <code>api.base</code> at OpenAI, Ollama, LM Studio or any compatible endpoint. Streaming, tool calls and plain-text tool-call salvage included.</p>
+      </div>
+      <div class="card">
+        <h3>Safety defaults</h3>
+        <p>Workspace sandbox, confirmation for writes and shell, fail-closed without a confirm callback, no redirects, bounded responses, secrets redacted in logs.</p>
+      </div>
+      <div class="card">
+        <h3>Built for small machines</h3>
+        <p>No .NET, no Electron, no browser engine. A single 32-bit EXE that runs on a 486-class machine with a dial-up-grade memory footprint.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="download">
+    <h2>Download <span class="zh">下载</span></h2>
+    <table class="dl">
+      <tr><th>File</th><th>What it is</th></tr>
+      <tr><td><a href="https://github.com/hsbaoyin/AIagent98/raw/main/dist/AGENT98.EXE">AGENT98.EXE</a></td><td>The GUI agent for Windows 95/98/ME/NT.</td></tr>
+      <tr><td><a href="https://github.com/hsbaoyin/AIagent98/raw/main/dist/A98.EXE">A98.EXE</a></td><td>The command-line agent (works in a DOS box / batch scripts).</td></tr>
+      <tr><td><a href="https://github.com/hsbaoyin/AIagent98/raw/main/dist/TLSPROBE.EXE">TLSPROBE.EXE</a></td><td>Small TLS diagnostic: check that HTTPS to your API host works.</td></tr>
+      <tr><td><a href="https://github.com/hsbaoyin/AIagent98/raw/main/dist/SAMPLE.INI">SAMPLE.INI</a></td><td>Commented example configuration.</td></tr>
+    </table>
+    <p class="note">The prebuilt EXEs are compiled with OpenWatcom for the Win9x target. Antivirus on a modern machine may flag old packers/headers &mdash; build from source if you prefer.</p>
+  </section>
+
+  <section id="quickstart">
+    <h2>Quick start <span class="zh">快速开始</span></h2>
+    <p>Copy the EXEs next to <code>agent98.ini</code>, set your API endpoint and key, then run <code>AGENT98.EXE</code> (GUI) or <code>A98.EXE</code> (CLI).</p>
+<pre>[api]
+base=https://api.openai.com/v1
+key=sk-...
+model=gpt-4o-mini
+
+[agent]
+workspace=.\workspace
+allow_shell=0
+allow_outside=0
+
+[net]
+allow=0</pre>
+    <p class="muted">Everything is off by default: the workspace sandbox is on, shell and network tools are off, and destructive tools ask first.</p>
+  </section>
+
+  <section>
+    <h2>Build from source <span class="zh">从源码构建</span></h2>
+<pre>rem OpenWatcom (shipped Win9x target)
+build_ow.cmd
+build_ow.cmd probe
+
+rem MinGW / CMake (host build and tests)
+cmake -B build\cmake -G "MinGW Makefiles"
+cmake --build build\cmake
+build\cmake\test_tools.exe</pre>
+    <p class="muted">Requires OpenWatcom 2.0 in <code>tools\openwatcom\ow</code> (or <code>WATCOM</code> set), or MinGW-w64 + CMake for the host build.</p>
+  </section>
+
+  <section>
+    <h2>Documentation <span class="zh">文档</span></h2>
+    <ul class="links">
+      <li><a href="https://github.com/hsbaoyin/AIagent98/blob/main/README.md">README &mdash; setup, configuration, architecture</a></li>
+      <li><a href="https://github.com/hsbaoyin/AIagent98/blob/main/TOOLS.md">TOOLS.md &mdash; every tool and its parameters</a></li>
+      <li><a href="https://github.com/hsbaoyin/AIagent98/blob/main/CHANGELOG.md">CHANGELOG.md &mdash; release history</a></li>
+      <li><a href="https://github.com/hsbaoyin/AIagent98/blob/main/AUDIT_REPORT.md">AUDIT_REPORT.md &mdash; security audit</a></li>
+    </ul>
+  </section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    AIagent98 &middot; MIT licensed &middot; <a href="https://github.com/hsbaoyin/AIagent98">github.com/hsbaoyin/AIagent98</a>
+  </div>
+</footer>
+
+</body>
+</html>
