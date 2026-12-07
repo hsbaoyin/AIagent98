@@ -1,0 +1,63 @@
+name: Bug report
+description: Something does not work on Windows 9x, or the build fails
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Win9x problems are much easier
+        to find with the exact machine, configuration and log, so please fill in
+        as much as you can.
+  - type: input
+    id: version
+    attributes:
+      label: AIagent98 version
+      description: Shown in the title bar and at the top of `agent98.log`, or the release tag.
+      placeholder: "0.3.2"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 95
+        - Windows 98
+        - Windows 98 SE
+        - Windows ME
+        - Windows NT / 2000 / XP
+        - Other (emulator or VM - say which in the description)
+    validations:
+      required: true
+  - type: dropdown
+    id: client
+    attributes:
+      label: Client
+      options:
+        - GUI (AGENT98.EXE)
+        - Console (A98.EXE)
+        - Build / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead? Mention the exact tool call, command or dialog if one was involved.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Configure ...
+        2. Ask the model to ...
+        3. ...
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and screenshots
+      description: Paste the tail of `agent98.log` (it sits next to the EXE). Screenshots help for GUI problems.
+      render: text
