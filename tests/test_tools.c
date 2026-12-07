@@ -809,7 +809,12 @@ int main(void)
      * workspace name, FindFirstFileA results), so list_dir used to put GBK
      * bytes into the body - "invalid unicode code point" - and the transcript
      * showed "????????". */
-    {
+    if (GetACP() != 936) {
+        /* The bytes below are GBK (CP936): on any other ANSI code page they
+         * mean different characters, so the repair assertions do not apply. */
+        printf("SKIP: ACP/UTF-8 repair tests (ANSI code page %u, not 936)\n",
+               (unsigned)GetACP());
+    } else {
         static const char gbk_ws[] = "build\\host\\\xd0\xc2\xbd\xa8";
         static const char utf8_ws[] = "\xe6\x96\xb0\xe5\xbb\xba";
         char saved_ws[sizeof(a.workspace)];
