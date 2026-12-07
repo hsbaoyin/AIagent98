@@ -5,6 +5,7 @@
 [![Platform: Windows 95/98/ME](https://img.shields.io/badge/platform-Windows%2095%20%7C%2098%20%7C%20ME-2b2b2b)](#)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/hsbaoyin/AIagent98?label=download)](https://github.com/hsbaoyin/AIagent98/releases/latest)
+[![CI](https://github.com/hsbaoyin/AIagent98/actions/workflows/ci.yml/badge.svg)](https://github.com/hsbaoyin/AIagent98/actions/workflows/ci.yml)
 [![No relay](https://img.shields.io/badge/relay%20box-not%20required-brightgreen)](#)
 
 **ChatGPT on Windows 98 — with a filesystem.**

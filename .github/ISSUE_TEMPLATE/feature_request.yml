@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest an idea or an improvement
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the use case, not only the solution you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Suggested solution
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Win9x considerations
+      description: Anything that matters for the 9x target (memory, 16-bit COMMAND.COM, GUI space, missing APIs)?

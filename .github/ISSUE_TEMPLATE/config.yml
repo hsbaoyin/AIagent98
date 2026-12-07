@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation and setup guide
+    url: https://hsbaoyin.github.io/AIagent98/
+    about: Install steps, configuration and the tool reference
+  - name: Project README
+    url: https://github.com/hsbaoyin/AIagent98/blob/main/README.md
+    about: Architecture notes and build instructions
