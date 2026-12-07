@@ -5,8 +5,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-- Fixed the transcript's native vertical scrollbar range, thumb tracking and
-  dragging; partial mouse-wheel deltas are now accumulated instead of dropped.
+## [0.3.2] - 2026-12-07
+
+Security and reliability release on top of 0.3.0/0.3.1.
+
+### Security
+
+- Sandbox: recursive walkers (`rmdir_force`, search, grep, glob, tree,
+  `replace_across`, `snapshot`) refuse reparse points; `rmdir` also refuses the
+  workspace root; skills files and directories are reparse-checked.
+- Network: a pre-connect host policy re-checks the canonical name, aliases and
+  the resolved IPv4 address (DNS rebinding / private and metadata addresses);
+  per-call `max_bytes`/timeout no longer mutate global config; redirects stay
+  disabled.
+- Confirmations: `http_request` with `out_file`, `http_download`, `mkdir`,
+  `touch` and `snapshot` always ask; the confirm dialog and logs redact secrets
+  case-insensitively (Authorization/Bearer/Cookie/token/...).
+- `apply_patch` keeps a persistent `.bak` for `restore` and never overwrites a
+  pre-existing one.
+
+### Fixed
+
+- Data integrity: temp+rename writes with rollback for file, session, skill and
+  network saves; a failed rollback keeps the recovery copy instead of deleting
+  the only good file; `append_file` and `restore` are transactional;
+  `replace_across` scans and validates before applying and rolls back on error;
+  snapshot/restore report real failures.
+- Compaction no longer splits an assistant tool-call turn from its tool
+  results; loaded sessions preserve the compacted summary.
+- cJSON ownership bugs in session load and tool-call salvage; checked OOM and
+  close paths in the API, SSE, HTTP and session code.
+- GUI: self-drawn transcript line mapping (folded tool output, variable line
+  heights), selection/wheel coordinates, GDI teardown, reserved device names
+  for session rename, and save-before-delete when renaming a skill.
+- CLI `/workspace`, `/save`, `/load` and `/export` convert UTF-8 arguments to
+  the ANSI code page instead of corrupting non-ASCII paths.
+
+### Docs
+
+- 47 tools documented consistently; `AUDIT_REPORT.md` re-verified with both
+  toolchains, unit tests and all smoke tests.
 
 ## [0.3.0] - 2026-11-25
 

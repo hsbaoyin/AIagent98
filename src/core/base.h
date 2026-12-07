@@ -14,7 +14,7 @@
 #include <stdarg.h>
 #include <time.h>
 
-#define A98_VERSION "0.3.0"
+#define A98_VERSION "0.3.2"
 #define A98_NAME "AIagent98"
 
 /* Compile-time build stamp.  __DATE__/__TIME__ are standard predefined
