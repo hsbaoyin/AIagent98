@@ -683,8 +683,11 @@ int main(void)
             printf("PASS: read_file restores UTF-8 Chinese text\n");
         }
 
-        /* A GBK file created by a Win9x application must be converted. */
-        if (write_raw("build/host/tool_gbk.txt", gbk_cn,
+        /* A GBK file created by a Win9x application must be converted.
+         * Only meaningful when the ANSI code page really is GBK. */
+        if (GetACP() != 936) {
+            printf("SKIP: GBK file conversion (ACP=%u)\n", (unsigned)GetACP());
+        } else if (write_raw("build/host/tool_gbk.txt", gbk_cn,
                       sizeof(gbk_cn) - 1) != 0) {
             printf("FAIL: cannot create the GBK fixture\n");
             failures++;
